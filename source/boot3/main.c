@@ -34,7 +34,7 @@ int sceNotificationSend(int userId, bool isLogged, const char *payload);
 /* (0042) aviso de falha com motivo: marca para o launcher nao repetir um aviso generico */
 static void notify_fail(const char *msg);
 static void notify(const char *msg) {
-  char buf[512];
+  char buf[768];
   snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
   sceNotificationSend(0xFE, true, buf);
 }
@@ -121,16 +121,16 @@ static int try_patch(pid_t pid) {
     if (kernel_proc_copyout(pid, CAVE_STATE, rec, sizeof rec)) return 0;
     for (size_t i = 0; i < sizeof rec; i++) used |= rec[i];
     if (used) { fprintf(g_log, "registro do 3o buffer (%#llx) em uso por outro patch: nada aplicado\n", (unsigned long long)CAVE_STATE);
-      notify_fail("LPZ: 60 FPS off - another mod uses the memory LPZ needs. The game runs at 30 FPS"); return -8; } }
+      notify_fail("LPZ：60 FPS 已停用，其他插件占用了所需内存，游戏将以 30 FPS 运行"); return -8; } }
   { const char *vc = vi_hard_conflict();   /* (0038) uma opcao ligada do VI-Patch usa a mesma memoria: nao mexe em nada */
     if (vc) { fprintf(g_log, "VI-Patch \"%s\" ligado: usa a mesma memoria do LPZ; nada aplicado (o VI-Patch tem prioridade)\n", vc);
-      { char m[160]; snprintf(m, sizeof m, "LPZ: 60 FPS off - turn off the VI-Patch option \"%s\" to use LPZ", vc); notify_fail(m); } return -9; } }
+      { char m[256]; snprintf(m, sizeof m, "LPZ：60 FPS 已停用，请先关闭 VI-Patch 中的「%s」选项", vc); notify_fail(m); } return -9; } }
   { static int eh_fails;   /* (0040) o boot3 pega o jogo no 1o milissegundo: o modulo pode ainda nao estar todo na lista */
     uint64_t ehb = eh_cave_base(pid, eh_fails ? NULL : g_log);   /* (0038) fora das cavernas de .text/bss do VI-Patch */
     if ((!ehb || eh_make_exec(pid, ehb, NULL)) && ++eh_fails < 1500) return 0;   /* (0040) tenta de novo */
     if (eh_fails) fprintf(g_log, "eh-cave: %d tentativa(s) ate a area ficar pronta\n", eh_fails);
     if (!ehb || eh_make_exec(pid, ehb, g_log)) { fprintf(g_log, "area de codigo no .eh_frame indisponivel: nada aplicado\n");
-      notify_fail("LPZ: 60 FPS couldn't start. Restart the game to try again"); return -9; }
+      notify_fail("LPZ：60 FPS 补帧未能启动，请重启游戏重试"); return -9; }
     g_cave_va = ehb + EH_CAVE3_OFF; }
   _Static_assert(sizeof CAVE_CODE <= EH_CAVE3_MAX, "rotina do 3o buffer grande demais");
   const uint64_t POOL_STOCK = 0x185c00000ULL, POOL_NEW = POOL_STOCK - POOL_CUT;
@@ -258,10 +258,10 @@ int main(void) {
   setvbuf(g_log, NULL, _IONBF, 0);
   fprintf(g_log, "----- boot3 (correcoes na abertura do jogo) -----\n");
   fprintf(g_log, "lpz framegen boot3: esperando o jogo abrir\n");
-  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ: close the game first, then load LPZ"); return 1; }
+  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ：请先关闭游戏，再加载 LPZ"); return 1; }
 #ifndef WAIT_FOREVER
   /* (0035) disparado de novo pelo launcher depois de o jogo fechar (ou dos 10 min): espera calado */
-  if (access("/data/lpz/boot3_quieto", F_OK)) notify("LPZ: ready. Start the game");
+  if (access("/data/lpz/boot3_quieto", F_OK)) notify("LPZ：已就绪，请启动游戏");
   else { remove("/data/lpz/boot3_quieto"); fprintf(g_log, "(de novo, sem notificacao)\n"); }
 #endif
   long start = ms_now(); pid_t pid = -1;
@@ -307,7 +307,7 @@ int main(void) {
     apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
     if (frozen) kill(pid, SIGCONT); }
   fclose(g_log);
-  if (r == 1) notify("LPZ: game detected. 60 FPS turns on by itself after loading - just play");   /* (0042) */
-  else if (r != 0 && r != -8 && r != -9) notify_fail("LPZ: 60 FPS couldn't start. Restart the game to try again");   /* -8/-9 ja avisaram; 0 = o jogo fechou */
+  if (r == 1) notify("LPZ：已检测到游戏，加载完成后将自动开启 60 FPS");   /* (0042) */
+  else if (r != 0 && r != -8 && r != -9) notify_fail("LPZ：60 FPS 补帧未能启动，请重启游戏重试");   /* -8/-9 ja avisaram; 0 = o jogo fechou */
   return r == 1 ? 0 : 1;
 }

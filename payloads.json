@@ -1,13 +1,13 @@
 {
-  "name": "LPZ Framegen",
+  "name": "LPZ Framegen (简体中文 + 待机修复)",
   "payloads": [
     {
-      "id": "lpz-framegen",
-      "name": "LPZ Framegen",
-      "description": "Frame generation for GTA VI (PPSA38500 01.002.001) on a jailbroken base PS5: 30 -> 60 FPS",
-      "filename": "lpz_framegen.elf",
-      "version": "v1.3.3",
-      "url": "https://github.com/Lilpez/LPZ-Framegen/releases/latest/download/lpz_framegen.elf"
+      "id": "lpz-framegen-zh",
+      "name": "LPZ Framegen (中文待机修复版)",
+      "description": "PS5 GTA VI (PPSA38500 01.002.001) 30 -> 60 FPS 补帧插件（全界面简体中文 + 待机修复 + Leonida 共存）",
+      "filename": "lpz_framegen_zh.elf",
+      "version": "v1.3.3-zh",
+      "url": "https://github.com/melon0918/LPZ-Framegen/releases/latest/download/lpz_framegen_zh.elf"
     }
   ]
 }

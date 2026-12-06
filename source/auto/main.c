@@ -23,7 +23,7 @@ typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 int sceNotificationSend(int userId, bool isLogged, const char *payload);
 static void notify(const char *msg) {
-  char buf[512];
+  char buf[768];
   snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
   sceNotificationSend(0xFE, true, buf);
 }
@@ -107,7 +107,7 @@ static void web_before(void) {
   FILE *f = fopen("/data/lpz/id.txt", "r"); if (f) { if (fgets(g_player_id, sizeof g_player_id, f)) g_player_id[strcspn(g_player_id, "\r\n")] = 0; fclose(f); }
 }
 static void web_after(void) {
-  if (g_report_req) { g_report_req = 0; snprintf(g_msg, sizeof g_msg, "  Reports are sent while the game runs"); }
+  if (g_report_req) { g_report_req = 0; snprintf(g_msg, sizeof g_msg, "  仅可在游戏运行期间发送日志"); }
   g_modo_saved = g_set.modo; settings_save();
 }
 /* (v1.2.1) primeira vez de uma versao nova: arquivos antigos de teste/diagnostico em /data/lpz mudam o comportamento
@@ -217,7 +217,7 @@ static void idle(int secs) {   /* espera atendendo a pagina */
 int main(void) {
   mkdir("/data/lpz", 0777);
   /* (0002) antes de abrir o log: o auto.txt e do launcher que ja esta rodando */
-  if (another_launcher()) { notify("LPZ is already running. To load another version, restart the PS5"); return 1; }
+  if (another_launcher()) { notify("LPZ 已在运行中。如需加载其他版本，请重启 PS5"); return 1; }
   /* (0036) um log so: launcher, boot3 e frame gen escrevem em /data/lpz/LPZ_LOG.txt (cada um abre em "a", sem buffer, uma
    * linha por escrita). O da carga anterior vira LPZ_LOG_prev.txt (depois de um kernel panic o crash fica nele). Os arquivos
    * antigos separados saem, para ninguem mandar um log velho. */
@@ -248,13 +248,13 @@ int main(void) {
   logf2("passo 2: procurando outro unlocker");
   /* o que a frame gen precisa do jogo FPS Unlocker agora vem no proprio LPZ (boot3). Se ele estiver rodando junto,
    * ele pode destravar o FPS (o padrao dele e fps=60) e brigar com as mesmas correcoes: avisa. */
-  if (unlocker_running()) { logf2("aviso: FPS Unlocker rodando junto (nao e preciso)"); notify("LPZ: the FPS Unlocker is not needed - remove it from autoload"); }
+  if (unlocker_running()) { logf2("aviso: FPS Unlocker rodando junto (nao e preciso)"); notify("LPZ：无需再加载 FPS Unlocker，请从自启列表中移除"); }
   logf2("passo 3: abrindo a pagina (porta 7979)");
   { int wo = web_open(); char l3[64]; snprintf(l3, sizeof l3, "passo 3: pagina rc=%d", wo); logf2(l3); }
   logf2("passo 4: buscando o IP");
-  { char ip[32] = "", m[160]; for (int i = 0; i < 10 && !web_ip(ip, sizeof ip); i++) { heartbeat(); sleep(1); }   /* (a rede pode demorar no boot) */
+  { char ip[32] = "", m[256]; for (int i = 0; i < 10 && !web_ip(ip, sizeof ip); i++) { heartbeat(); sleep(1); }   /* (a rede pode demorar no boot) */
     { char l5[80]; snprintf(l5, sizeof l5, "passo 5: IP=%s, mandando a notificacao", ip[0] ? ip : "(nenhum)"); logf2(l5); }
-    if (ip[0]) snprintf(m, sizeof m, "LPZ " LPZ_VERSION " ready - open the game (settings: http://%s:%d)", ip, WEB_PORT); else snprintf(m, sizeof m, "LPZ " LPZ_VERSION " ready - open the game");   /* (0042) */
+    if (ip[0]) snprintf(m, sizeof m, "LPZ %s 已就绪，请启动游戏（网页控制台：http://%s:%d）", LPZ_VERSION, ip, WEB_PORT); else snprintf(m, sizeof m, "LPZ %s 已就绪，请启动游戏", LPZ_VERSION);   /* (0042) */
     notify(m); }
 #ifdef LPZ_UPDATE_CHECK
   logf2("passo 6: consulta de versao");
@@ -320,13 +320,13 @@ int main(void) {
       snprintf(line, sizeof line, "ciclo %d: frame gen NAO iniciada: %s", ciclo, why); logf2(line);
     }
     if (hdr) {
-      if (!boot3_warned()) notify("LPZ: 60 FPS couldn't start. The game runs at 30 FPS - restart the game to try again");
+      if (!boot3_warned()) notify("LPZ：60 FPS 补帧未能启动，游戏将以 30 FPS 运行，请重启游戏重试");
     } else if (ok) {
       idle(8);                                     /* deixa a abertura assentar */
       g_web_want = 0;
       web_close();
     } else {
-      if (find_game() == pid && !game_leaving(pid) && !boot3_warned()) notify("LPZ: 60 FPS couldn't start. The game runs at 30 FPS - restart the game to try again");
+      if (find_game() == pid && !game_leaving(pid) && !boot3_warned()) notify("LPZ：60 FPS 补帧未能启动，游戏将以 30 FPS 运行，请重启游戏重试");
     }
     /* 3. espera o jogo fechar */
     watch_game(pid, ok && !hdr, ciclo);

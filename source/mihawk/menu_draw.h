@@ -6,6 +6,7 @@
 #include <string.h>
 #include <math.h>
 #include "menu_font.h"
+#include "menu_font_zh.h"
 
 #define MD_MARGIN 60            /* borda transparente em volta do painel (sombra) */
 #define MD_PW 1080              /* largura do painel */
@@ -72,19 +73,43 @@ static void md_line(float ax, float ay, float bx, float by, float w, float r, fl
     md_px(x, y, r, g, b, a * md_clamp01(0.5f - d));
   }
 }
-/* ---------- texto ---------- */
+/* ---------- texto (ASCII Inter + UTF-8 CJK bitmap fallback) ---------- */
+static uint32_t md_utf8_next(const char **p) {
+  const uint8_t *s = (const uint8_t *)*p;
+  uint8_t c = *s;
+  if (!c) return 0;
+  if (c < 0x80) { *p = (const char *)(s + 1); return c; }
+  if ((c & 0xe0) == 0xc0 && s[1]) { *p = (const char *)(s + 2); return ((uint32_t)(c & 0x1f) << 6) | (s[1] & 0x3f); }
+  if ((c & 0xf0) == 0xe0 && s[1] && s[2]) { *p = (const char *)(s + 3); return ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(s[1] & 0x3f) << 6) | (s[2] & 0x3f); }
+  if ((c & 0xf8) == 0xf0 && s[1] && s[2] && s[3]) { *p = (const char *)(s + 4); return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[1] & 0x3f) << 12) | ((uint32_t)(s[2] & 0x3f) << 6) | (s[3] & 0x3f); }
+  *p = (const char *)(s + 1);
+  return '?';
+}
 static int md_text_w(const struct mf_font *f, const char *s) {
-  int w = 0; for (; *s; s++) { int c = (unsigned char)*s; if (c >= MF_FIRST && c <= MF_LAST) w += f->g[c - MF_FIRST].adv; } return w;
+  int w = 0;
+  while (*s) {
+    uint32_t cp = md_utf8_next(&s);
+    if (cp >= MF_FIRST && cp <= MF_LAST) w += f->g[cp - MF_FIRST].adv;
+    else {
+      const struct mf_glyph *zg = mf_zh_find(f->size, cp);
+      if (zg) w += zg->adv;
+    }
+  }
+  return w;
 }
 /* align: 0 esquerda, 1 direita (x = borda direita), 2 centro. y = linha de base */
 static int md_text(const struct mf_font *f, int x, int y, const char *s, int align, float r, float g, float b, float a) {
   int w = md_text_w(f, s);
   if (align == 1) x -= w; else if (align == 2) x -= w / 2;
-  for (; *s; s++) {
-    int c = (unsigned char)*s; if (c < MF_FIRST || c > MF_LAST) continue;
-    const struct mf_glyph *gl = &f->g[c - MF_FIRST];
+  while (*s) {
+    uint32_t cp = md_utf8_next(&s);
+    const struct mf_glyph *gl = NULL;
+    const uint8_t *data = MF_DATA;
+    if (cp >= MF_FIRST && cp <= MF_LAST) gl = &f->g[cp - MF_FIRST];
+    else { gl = mf_zh_find(f->size, cp); data = MF_ZH_DATA; }
+    if (!gl) continue;
     for (int j = 0; j < gl->h; j++) for (int i = 0; i < gl->w; i++) {
-      uint8_t cov = MF_DATA[gl->off + j * gl->w + i];
+      uint8_t cov = data[gl->off + j * gl->w + i];
       if (cov) md_px(x + gl->bx + i, y + gl->by + j, r, g, b, a * cov / 255.0f);
     }
     x += gl->adv;
@@ -161,7 +186,7 @@ static int md_render(uint32_t *buf, int w, int h, const struct md_view *v) {
     switch (r->kind) {
     case MD_HEADER: {
       int tx = x + md_text(&F_TITLE_B, x, y + 92, "LPZ", 0, C_ACC, 1) + 18;
-      md_text(&F_TITLE_S, tx, y + 92, r->on && r->label ? r->label : "Framegen", 0, C_WHITE, 1);   /* (0026) pagina interna: "LPZ More settings" */
+      md_text(&F_TITLE_S, tx, y + 92, r->on && r->label ? r->label : "补帧菜单", 0, C_WHITE, 1);   /* (0026) pagina interna: "LPZ 更多设置" */
       if (r->value) {
         int vw = md_text_w(&F_VER, r->value) + 48;
         md_rrect(xr - vw, y + 36, xr, y + 92, 28, C_ACC, 0.28f); md_rrect_stroke(xr - vw, y + 36, xr, y + 92, 28, 2, C_ACC, 0.75f);
@@ -206,8 +231,8 @@ static int md_render(uint32_t *buf, int w, int h, const struct md_view *v) {
       break;
     case MD_FOOTER: {
       int ky = (int)Y1 - 120, kx = x;
-      md_key(kx, ky, 1); kx += 70; kx += md_text(&F_KEYS, kx, md_base(&F_KEYS, ky + 26), "Select", 0, C_DIM, 1) + 54;
-      md_key(kx, ky, 0); kx += 70; md_text(&F_KEYS, kx, md_base(&F_KEYS, ky + 26), r->label ? r->label : "Close", 0, C_DIM, 1);
+      md_key(kx, ky, 1); kx += 70; kx += md_text(&F_KEYS, kx, md_base(&F_KEYS, ky + 26), "确认", 0, C_DIM, 1) + 54;
+      md_key(kx, ky, 0); kx += 70; md_text(&F_KEYS, kx, md_base(&F_KEYS, ky + 26), r->label ? r->label : "关闭", 0, C_DIM, 1);
       if (r->value) md_text(&F_KEYS, xr, md_base(&F_KEYS, ky + 26), r->value, 1, C_FAINT, 1);
     } break;
     default: break;
