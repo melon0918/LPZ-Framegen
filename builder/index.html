@@ -37,7 +37,7 @@
     <ol>
       <li>You need to own <b>Lossless Scaling</b> (Steam). Find <code>Lossless.dll</code> in its install folder:<br><code>Steam\steamapps\common\Lossless Scaling\Lossless.dll</code></li>
       <li>Everything runs in this browser tab. <b>Your file is not uploaded anywhere.</b></li>
-      <li>The result is one small file, <code>lossless.pack</code>, made only for your console. Do not share it.</li>
+      <li>The result is one small file, <code>lossless.pack</code>, made only for your console. Do not share it. It works with every Output resolution (4K, 1440p and 1080p).</li>
     </ol>
   </div>
 
@@ -174,14 +174,15 @@ _ids = sorted(int(f[:-4]) for f in os.listdir('/lpz/lsfg/spv')) if os.path.isdir
     say("Building the pack…"); bar(0.9); await tick();
     const res = py.runPython(`
 import os, sys, runpy, io, contextlib
-os.environ.update(LSFG_PSBC='1', LSFG_PSBC_DIR='/lpz/sb', LSFG_GUARD='1', LSFG_PACK='1', LSFG_NAME='LG50')
-for m in ('binds', 'spvinfo', 'cache2bin'): sys.modules.pop(m, None)
-os.chdir('/lpz/lsfg'); sys.argv = ['mklsfg.py']; _o = io.StringIO()
-try:
-    with contextlib.redirect_stdout(_o): runpy.run_path('/lpz/lsfg/mklsfg.py', run_name='__main__')
-    _err = ''
-except BaseException as e:
-    _err = type(e).__name__ + ': ' + str(e)
+os.chdir('/lpz/lsfg'); sys.argv = ['mklsfg.py']; _o = io.StringIO(); _err = ''
+# (06/12) uma parte para cada saida: 1440p e 1080p primeiro, e elas vao dentro do pacote de 4K (o LPZ antigo le so o de 4K)
+for _out, _name, _extra in (('1440', 'LG1440', ''), ('1080', 'LG1080', ''), ('', 'LG50', 'lsfg_pipe_lg1440.pack,lsfg_pipe_lg1080.pack')):
+    os.environ.update(LSFG_PSBC='1', LSFG_PSBC_DIR='/lpz/sb', LSFG_GUARD='1', LSFG_PACK='1', LSFG_NAME=_name, LPZ_OUT=_out, LSFG_EXTRA=_extra)
+    for m in ('binds', 'spvinfo', 'cache2bin'): sys.modules.pop(m, None)
+    try:
+        with contextlib.redirect_stdout(_o): runpy.run_path('/lpz/lsfg/mklsfg.py', run_name='__main__')
+    except BaseException as e:
+        _err = (_out or '4K') + ': ' + type(e).__name__ + ': ' + str(e); break
 [_err, _o.getvalue().strip().splitlines()[-1] if _o.getvalue().strip() else '']
 `).toJs();
     if (res[0]) throw new Error("Could not build the pack (" + res[0] + ")");

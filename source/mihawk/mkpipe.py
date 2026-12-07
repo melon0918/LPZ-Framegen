@@ -5,7 +5,12 @@ import struct, json, os, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FGW = os.path.join(HERE, 'network.fgw')   # MihawkGen network (GPL-3.0, github.com/mihawk-99/PS5_MihawkGen)
-W, H = 3840, 2160                    # buffers de tela do jogo
+# saida = buffers de tela do jogo: 3840x2160, ou 2560x1440 com LPZ_OUT=1440 (swapchain 1440p). O pipe 1440p usa os shaders
+# *_1440 / down33 (source/shaders/compile1440.sh) e nao mexe no pipe.h nem no weights.bin (ficam os 4K).
+OUTR = os.environ.get('LPZ_OUT', '')   # (1080p) '1440', '1080' ou '' (4K)
+OUT1440 = OUTR in ('1440', '1080')     # saida menor que 4K (o nome ficou do 1440p)
+W, H = {'1440': (2560, 1440), '1080': (1920, 1080)}.get(OUTR, (3840, 2160))   # buffers de tela do jogo
+DOWN, RCAS = {'1440': ('down33', 'rcas_1440'), '1080': ('down22', 'rcas_1080')}.get(OUTR, ('down', 'rcas'))
 WW, WH = 512, 288                    # tamanho de trabalho (kWorkingHeight = 288)
 cd = lambda a, b: -(-a // b)
 
@@ -13,6 +18,10 @@ cd = lambda a, b: -(-a // b)
 def kernel_info(name):
     d = open(os.path.join(HERE, name + '.cache'), 'rb').read(); code = open(os.path.join(HERE, name + '.bin'), 'rb').read()
     i = d.find(code[:32]); assert i > 0, name; base = i - 1320
+    if i != 1320:   # Mesa mais nova (26: codigo em 928) poe RSRC1/2 em outro lugar: achados pelo padrao, como no mklsfg.py
+        cand = [o for o in range(0, i - 8, 4) if (struct.unpack_from('<I', d, o)[0] & 0xffffffc0) == 0x602c0000
+                and 1 <= (struct.unpack_from('<I', d, o + 4)[0] >> 1) & 31 <= 16 and struct.unpack_from('<I', d, o + 4)[0] >> 13 == 0]
+        assert len(cand) == 1, (name, cand); base = cand[0] - 0xcc
     w = lambda o: struct.unpack_from('<I', d, o + base)[0]
     dis = open(os.path.join(HERE, name + '.txt')).read().split('disasm:', 1)[1]
     assert 'scratch_' not in dis, name + ' usa scratch'
@@ -45,7 +54,7 @@ for bi, (scale, width, nconv, radius) in enumerate(blocks):
         layers.append(dict(cin=cin, cout=cout, leaky=leaky, ig=ig, og=og, wbase=wbase, bbase=bbase))
     convs.append(layers)
 assert at == len(b)
-open(os.path.join(HERE, 'weights.bin'), 'wb').write(weights)
+if not OUT1440: open(os.path.join(HERE, 'weights.bin'), 'wb').write(weights)
 
 # ---- imagens (offsets dentro da regiao de imagens; linear, linhas multiplas de 256 B)
 images = []
@@ -70,7 +79,7 @@ SNAP = [IMG(960, 540, 1, 56, 4), IMG(960, 540, 1, 56, 4)]   # copias das entrada
 # pixels limpos embaixo do contador e do menu (o quadro real vira o 'anterior' do proximo: a frame gen
 # nao pode ver o desenho, senao arrasta ele junto com a cena)
 OVX, OVY, OVW_, OVH_ = 48, 48, 273, 112
-MNX, MNY, MNW_, MNH_ = (3840 - 1472) // 2, (2160 - 1088) // 2, 1472, 1088
+MNX, MNY, MNW_, MNH_ = (W - 1472) // 2, (H - 1088) // 2, 1472, 1088
 SAVE_OV = IMG(320, OVH_, 1, 56, 4); SAVE_MN = IMG(MNW_, MNH_, 1, 56, 4)
 
 # ---- passes (fg_neural.cpp, mesma ordem). bindings: ('S'|'I'|'B', imagem)
@@ -86,9 +95,9 @@ def BOX_SAVE(mode=2):
     P(K('boxcopy'), MNW_, MNH_, [('I', GAME_CUR), ('I', SAVE_MN)], [MNX, MNY, 0, 0, MNW_, MNH_], mode=mode)
 BOX_RESTORE()                       # antes de tudo: o 'anterior' volta a ficar limpo
 taps = (min(8, max(1, cd(cd(W, WW), 2))), min(8, max(1, cd(cd(H, WH), 2))))
-assert taps == (4, 4), taps            # o kernel 'down' foi compilado com 4,4
+assert taps == {'1440': (3, 3), '1080': (2, 2)}.get(OUTR, (4, 4)), taps   # o kernel 'down' foi compilado com 4,4 (down33: 3,3 para 2560x1440)
 for f, src in enumerate((GAME_PREV, GAME_CUR)):
-    P(K('down'), WW, WH, [('S', src), ('I', work[f])], [WW, WH])
+    P(K(DOWN), WW, WH, [('S', src), ('I', work[f])], [WW, WH])
 for bi in range(nblk - 1, -1, -1):
     B = blk[bi]
     if B['scale'] == 1: continue
@@ -119,7 +128,7 @@ last = blk[-1]
 P(K('final_C'), W, H, [('S', GAME_PREV), ('S', GAME_CUR), ('S', last['flow']), ('S', last['mask']), ('I', RASC), ('S', work[0])],
   [W, H, f32(WW), f32(WH), f32(float(last['scale'])), f32(0.5), 0])
 # nitidez do quadro gerado (RCAS, sharp 0.7 -> escala 2^-0.7)
-P(K('rcas'), W, H, [('I', RASC), ('I', OUT)], [f32(2.0 ** -0.7)])
+P(K(RCAS), W, H, [('I', RASC), ('I', OUT)], [f32(2.0 ** -0.7)])
 # contador de FPS (Menoli): no quadro gerado e no real (depois do final, que le o real sem o texto)
 OVW, OVH = 9 * 28 + 28 - 7, 2 * 49 + 28 - 14
 MNW, MNH = 44 * 32 + 64, 16 * 64 + 64
@@ -172,12 +181,12 @@ img_total = sum(cd(im['size'], 0x10000) * 0x10000 for im in images)
 L['TOTAL'] = cd(L['IMAGES'] + img_total, 0x200000) * 0x200000
 assert len(code) <= L['TABLES'] - L['CODE']
 
-with open(os.path.join(HERE, 'pipe.h'), 'w', newline='\n') as f:
+with (open(os.devnull, 'w') if OUT1440 else open(os.path.join(HERE, 'pipe.h'), 'w', newline='\n')) as f:
     f.write('/* gerado por mkpipe.py - nao editar */\n#pragma once\n#include <stdint.h>\n')
     for k, v in L.items(): f.write('#define MP_OFF_%s %#xULL\n' % (k, v))
     f.write('#define MP_NKERNELS %d\n#define MP_NIMAGES %d\n#define MP_NPASSES %d\n' % (len(kernels), len(images), len(passes)))
     f.write('#define MP_GAME_PREV (-1)\n#define MP_GAME_CUR (-2)\n#define MP_WEIGHTS_BIND (-10)\n#define MP_WEIGHTS_BYTES %d\n' % len(weights))
-    f.write('#define MP_OVERLAY_K %d\n#define MP_RCAS_K %d\n#define MP_UI_BIND (-11)\n' % (kidx[('overlay', 1)], kidx[('rcas', 1)]))
+    f.write('#define MP_OVERLAY_K %d\n#define MP_RCAS_K %d\n#define MP_UI_BIND (-11)\n' % (kidx[('overlay', 1)], kidx[(RCAS, 1)]))
     f.write('#define MP_IMG_SNAP0 %d\n#define MP_IMG_SNAP1 %d\n#define MP_IMG_OUT %d\n' % (SNAP[0], SNAP[1], OUT))
     f.write('struct mp_kernel { uint32_t off, rsrc1, rsrc2, nz, user; };\n')
     f.write('static const struct mp_kernel MP_KERNELS[] = {\n' + ''.join('  {%#x, %#x, %#x, %d, %d}, /* %s */\n' % (koff[i], k['rsrc1'], k['rsrc2'], k['nz'], k['user'], k['name']) for i, k in enumerate(kernels)) + '};\n')

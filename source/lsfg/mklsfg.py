@@ -11,7 +11,12 @@ from binds import local_size
 from spvinfo import info as spv_info
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-W, H = 3840, 2160                      # buffers de tela do jogo
+# saida = buffers de tela do jogo: 3840x2160, ou 2560x1440 com LPZ_OUT=1440 (swapchain 1440p; so MihawkGen + Guard e o
+# modo captura). Os pipes 1440p usam os shaders compilados para essa saida (source/shaders/compile1440.sh).
+OUTR = os.environ.get('LPZ_OUT', '')   # (1080p) '1440', '1080' ou '' (4K)
+OUT1440 = OUTR in ('1440', '1080')     # saida menor que 4K (o nome ficou do 1440p)
+W, H = {'1440': (2560, 1440), '1080': (1920, 1080)}.get(OUTR, (3840, 2160))   # buffers de tela do jogo
+O = lambda x: x * W // 3840                        # distancia em pixels 4K levada para esta saida
 FLOW_SCALE = float(os.environ.get('LSFG_FLOW', '0.5'))
 QUALITY = os.environ.get('LSFG_QUALITY', '0') == '1'   # modo qualidade (padrao do PC): 4 canais em vez de 2
 C = 4 if QUALITY else 2
@@ -30,6 +35,11 @@ cd = lambda a, b: -(-a // b)
 MIHAWK = os.path.join(HERE, '..', 'mihawk')
 EXTRA = {'overlay': (3, [3]), 'menu': (0, [3, 7]), 'ovmenu': (0, [3, 7, 7]), 'boxcopy': (6, [3, 3]), 'raw32': (2, [3, 3]), 'rawmv': (2, [2, 3]), 'rawdp': (2, [2, 3]), 'down4k': (0, [3, 3]), 'rawcol': (2, [2, 3]), 'rawmvf': (2, [2, 3]), 'rawdpf': (2, [2, 3]), 'vg_clear': (2, [7, 7, 7]), 'vg_ext': (2, [2, 2, 2, 2, 7]), 'vg_splat1': (2, [2, 2, 7, 7]), 'vg_splat2': (2, [2, 2, 7, 7, 7]), 'vg_fill_fg': (2, [2, 7, 7, 7]), 'vg_fill_32': (2, [2, 7, 7, 7]), 'vg_fill_16': (2, [2, 7, 7, 7]), 'vg_fill_8': (2, [2, 7, 7, 7]), 'vg_fill_4': (2, [2, 7, 7, 7]), 'vg_fill_2': (2, [2, 7, 7, 7]), 'vg_fill_1': (2, [2, 7, 7, 7]), 'vg_compose': (2, [0, 2, 2, 2, 2, 2, 2, 7, 7, 3]), 'vg_hybrid': (2, [0, 2, 2, 2, 2, 2, 2, 7, 7, 3]), 'vg_guard': (2, [0, 2, 2, 2, 2, 2, 2, 7, 7, 3, 7]), 'vg_blur': (2, [2, 2, 7, 7, 3, 2]), 'vg_maska': (2, [0, 2, 2, 2, 7, 7]), 'vg_maskb': (2, [7]), 'vg_maskc': (2, [7]), 'vg_pers': (2, [0, 2, 2, 2, 2, 2, 2, 7, 3]), 'vg_savedp': (2, [2, 3]), 'reccol': (2, [2, 3])}           # kernels do LPZ (contador, menu): push dwords, tipos
 VGDIR = os.path.join(HERE, '..', 'vg', 'out')
+# kernels cujo codigo depende do tamanho da saida: versoes 1440p (mesmas ligacoes e push)
+S1440 = {k: k + '_' + (OUTR or '1440') for k in ('vg_maska', 'vg_maskb', 'vg_maskc', 'vg_guard', 'vg_blur', 'ovmenu', 'down4k')}
+for _k, _v in S1440.items(): EXTRA[_v] = EXTRA[_k]
+OK = (lambda k: S1440.get(k, k)) if OUT1440 else (lambda k: k)   # K() troca os nomes (os do MihawkGen: o mkpipe.py ja escolhe)
+assert not OUT1440 or GUARD or os.environ.get('LSFG_NONE', '0') == '1', 'LPZ_OUT=1440/1080: modes with Guard (MihawkGen or Lossless) or capture only'   # (06/12) Lossless + Guard tambem
 MH_NZ = {}                                   # kernels do MihawkGen: tamanho do grupo em z (conv)
 XPUSH = {}                                   # passe -> push fixos (ate 8 dwords) dos kernels do MihawkGen
 def kpath(sid, ext):
@@ -71,7 +81,7 @@ def kernel_info(sid):
 kernels = []; kidx = {}
 def K(sid):
     if MIHAWKG and isinstance(sid, int): return 0      # MihawkGen + Guard: nada do Lossless (nem precisa dos arquivos dele)
-    sid = SID(sid) if isinstance(sid, int) else sid
+    sid = SID(sid) if isinstance(sid, int) else OK(sid)
     if sid not in kidx:
         kidx[sid] = len(kernels); kernels.append(kernel_info(sid))
     return kidx[sid]
@@ -91,8 +101,8 @@ def IMG(w, h, fmt=FMT_RGBA8, lin=False):
 GAME_PREV, GAME_CUR, GAME_GEN = -1, -2, -3
 NULL = IMG(1, 1)                       # imagem preta 1x1 (no lugar das entradas que faltam)
 OVX, OVY, OVW_, OVH_ = 48, 48, 273, 112                       # caixa do contador
-MNX, MNY, MNW_, MNH_ = (3840 - 1472) // 2, (2160 - 1088) // 2, 1472, 1088   # caixa do menu
-if GUARD: MNX, MNY, MNW_, MNH_ = 2570, 340, 1200, 1464   # menu bonito: canto direito (igual ao ovmenu.comp e ao menu_draw.h)
+MNX, MNY, MNW_, MNH_ = (W - 1472) // 2, (H - 1088) // 2, 1472, 1088   # caixa do menu
+if GUARD: MNX, MNY, MNW_, MNH_ = O(2570), O(340), O(1200), O(1464)   # menu bonito: canto direito (igual ao ovmenu.comp e ao menu_draw.h; 1440p: 2/3)
 SAVE_OV, SAVE_MN = IMG(OVW_, OVH_), IMG(MNW_, MNH_)            # pixels limpos embaixo deles
 # constantes (buffer uniforme, 48 bytes cada): indice -> (timestamp, first_iter, first_iter_s)
 CONSTS = [(0.0, 0, 0), (0.5, 0, 0), (0.5, 1, 0), (0.5, 0, 1)]
@@ -209,7 +219,7 @@ if NONE:   # sem LSFG: o 3o buffer recebe uma copia do atual; captura em resoluc
     passes.clear(); del images[3:]; CAP = []
     PB(0, 0, OVX, OVY, OVW_, OVH_, SAVE_OV, GAME_PREV); PB(0, 0, MNX, MNY, MNW_, MNH_, SAVE_MN, GAME_PREV)
     PB(0, 0, 0, 0, W, H, GAME_CUR, GAME_GEN)
-    EW, EH = 2304, 1296                                   # buffers de vetores/profundidade do jogo (res 60%)
+    EW, EH = {'1440': (2560, 1440), '1080': (1920, 1080)}.get(OUTR, (2304, 1296))    # buffers de vetores/profundidade do jogo (res 60%; 1440p: ate os 2560x1440 de fabrica)
     CAP = [IMG(1600, 1000, lin=True), IMG(1600, 1000, lin=True), IMG(EW, EH, lin=True), IMG(EW, EH, lin=True), IMG(EW, EH, lin=True)]
     PREVD = IMG(EW, EH, lin=True)                         # profundidade do quadro anterior (copiada todo quadro)
     for src, dst in zip((GAME_PREV, GAME_CUR), CAP):
@@ -272,10 +282,14 @@ if MIHAWKG:   # o MihawkGen (rede neural de fluxo, fg/mihawk/mkpipe.py) gera o q
         assert EXTRA[name][0] == len(q['push']) <= 8, name
         binds = [('B', WIMG) if (t == 'B' and i == -10) else (t, MI(i)) for t, i in q['binds']]
         XPUSH[len(passes)] = list(q['push'])
-        if name == 'rcas': XPUSH[len(passes)] = [struct.unpack('<I', struct.pack('<f', 2.0 ** -0.35))[0]]   # mais nitidez: o gerado saia ~10% mais macio que o real (gravacao)
+        if name.startswith('rcas'): XPUSH[len(passes)] = [struct.unpack('<I', struct.pack('<f', 2.0 ** -0.35))[0]]   # mais nitidez: o gerado saia ~10% mais macio que o real (gravacao)
         passes.append(dict(k=K(name), gx=q['gx'], gy=q['gy'], binds=binds, mode=2, cap=2))
 if HYB:    # depois do generate do Lossless: so as bordas de profundidade sao refeitas com os vetores do jogo
     MW, MH = 2304, 1296                                    # res 60% (o injetor confere o tamanho da textura do jogo)
+    # swapchain 1440p: a cena de fabrica (2/3) e 2560x1440 (o boot3 mantem a escala em 2/3 ou menos); a grade da mascara
+    # em blocos de 8x8 acompanha (vg/common.glsl MTW/MTH e os planos dela, ate 1000000 floats)
+    MTW, MTH, MSKH = 288, 162, 832
+    if OUTR == '1440': MW, MH, MTW, MTH, MSKH = 2560, 1440, 320, 180, 977   # (1080p: a cena vai ate 1920x1080, cabe na grade do 4K)
     EXTB = IMG(64, 1, FMT_R32F, lin=True)
     PREVD = IMG(MW, MH, FMT_R32F)
     EWH = [0xEEEE0001, 0xEEEE0002]
@@ -292,10 +306,10 @@ if HYB:    # depois do generate do Lossless: so as bordas de profundidade sao re
         DUM = IMG(MW, 8, FMT_R32F, lin=True)               # o vg_clear so zera as medidas (as 8 primeiras linhas dele)
         V('vg_clear', [Bf(DUM), Bf(DUM), Bf(EXTB)], 8, 1)
         V('vg_ext', [T(-20), T(-21), T(PREVD), T(-26), Bf(EXTB)])   # -26: a outra candidata a profundidade
-        b = IMG(1024, 832, FMT_R32F, lin=True)             # mascara em blocos de 8x8 (288x162): resumo, horizontal, vertical
-        V('vg_maska', [SAMP_EDGE, T(-20), T(-21), T(-22), Bf(EXTB), Bf(b)], 288, 162)
-        V('vg_maskb', [Bf(b)], 288, 162)
-        V('vg_maskc', [Bf(b)], 288, 162)
+        b = IMG(1024, MSKH, FMT_R32F, lin=True)            # mascara em blocos de 8x8 (288x162): resumo, horizontal, vertical
+        V('vg_maska', [SAMP_EDGE, T(-20), T(-21), T(-22), Bf(EXTB), Bf(b)], MTW, MTH)
+        V('vg_maskb', [Bf(b)], MTW, MTH)
+        V('vg_maskc', [Bf(b)], MTW, MTH)
         V('vg_guard', [SAMP_EDGE, T(GAME_PREV), T(GAME_CUR), T(-20), T(-21), T(PREVD), T(-22), Bf(b), Bf(EXTB), S(GAME_GEN), ('B', -11)], W, H)   # -11: buffer do menu (chaves na palavra 12)
         V('vg_blur', [T(-20), T(-22), Bf(EXTB), ('B', -11), S(GAME_GEN), T(-21)], W, H)   # motion blur no gerado (liga pelos bits 8-9 da palavra 12)
     VG_TAIL = lambda: V('vg_savedp', [T(-21), S(PREVD)])
@@ -309,6 +323,11 @@ if HYB:    # depois do generate do Lossless: so as bordas de profundidade sao re
     # (30/11) capturas iguais nos dois modos com Guard: gerado inteiro + recorte de BAIXO/CENTRO da tela (a legenda), reduzido 2x:
     # gerado, atual, anterior e a camada do HUD (alfa no vermelho) + vetores
     REC = ((GAME_GEN, 0, 0, 6, 0), (GAME_GEN, 1600, 500, 1, 0), (GAME_CUR, 1600, 500, 1, 0), (GAME_GEN, 1280, 1440, 2, 0), (-22, 1280, 1440, 2, 3), (-21, 0, 0, 4, 2))   # centro (personagem) em resolucao cheia + baixo/centro (legenda)
+    # 1440p: as mesmas 6 capturas (640x360 cada): quadro inteiro / 4, recorte do centro, baixo/centro / 2, a camada do HUD e a
+    # profundidade / 4. A camada do HUD inteira / 4 a partir do canto (thegl0w 64df9e6): no nativo ela e 2560x1440 e cobre o
+    # quadro (mostra se o injetor pegou a camada certa ou uma textura da cena do mesmo tamanho); com tela 4K mostra o canto 2560x1440
+    if OUTR == '1080': REC = ((GAME_GEN, 0, 0, 3, 0), (GAME_GEN, 640, 360, 1, 0), (GAME_CUR, 640, 360, 1, 0), (GAME_GEN, 320, 540, 2, 0), (-22, 0, 0, 3, 3), (-21, 0, 0, 3, 2))
+    elif OUT1440: REC = ((GAME_GEN, 0, 0, 4, 0), (GAME_GEN, 960, 333, 1, 0), (GAME_CUR, 960, 333, 1, 0), (GAME_GEN, 640, 720, 2, 0), (-22, 0, 0, 4, 3), (-21, 0, 0, 4, 2))
     for ref, x0, y0, st, md in REC:
         CAP.append(IMG(640, 360, lin=True))
         passes.append(dict(k=K('reccol'), gx=cd(640, 8), gy=cd(360, 8), binds=[T(ref), S(CAP[-1])], mode=2, push=[x0 | (y0 << 16) | (md << 28) | (1 << 31), st], cap=1))
@@ -372,6 +391,18 @@ for k in kernels:
         if 's_endpgm' in line: break
     assert idx * 4 == len(k['code']), (k['sid'], idx * 4, len(k['code']))
     code += k['code']
+# (06/12) LSFG_EXTRA=a.pack,b.pack: os pacotes de 1440p/1080p vao dentro do codigo deste (4K), depois do codigo de verdade.
+# O LPZ antigo carrega este pacote como sempre (o codigo a mais nao e usado); o novo acha as secoes pelo 'reserved' do cabecalho.
+EXTRA_PACKS = [x for x in os.environ.get('LSFG_EXTRA', '').split(',') if x]
+EXTRA_REL = 0
+if EXTRA_PACKS:
+    assert not OUTR, 'LSFG_EXTRA: so no pacote de 4K'
+    while len(code) % 4: code += b'\0'
+    EXTRA_REL = len(code)
+    for x in EXTRA_PACKS:
+        xb = open(x, 'rb').read(); assert xb[:8] == b'LPZPACK1' and struct.unpack_from('<I', xb, 12)[0] in (1440, 1080), x
+        code += xb
+        while len(code) % 4: code += b'\0'
 NPASS = len(passes)
 TABLE_SZ = 0x400 if QUALITY else 0x300
 NVAR = 3                                   # variantes de historico
@@ -421,7 +452,7 @@ with open(os.path.join(HERE, 'lsfg_pipe_%s.h' % N.lower()), 'w', newline='\n') a
 if os.environ.get('LSFG_PACK', '0') == '1':   # pacote binario do pipe (o elf publico carrega de /data/lpz/lossless.pack)
     assert not WINIT, 'pacote: so pipes sem dados iniciais (Lossless)'
     def al4(b): return b + b'\0' * (-len(b) % 4)
-    head = struct.pack('<8sII', b'LPZPACK1', 2, 0)
+    head = struct.pack('<8sII', b'LPZPACK1', 2, int(OUTR or 0))   # (06/12) reserved = altura da saida (0 = 4K): o pacote pode ter uma secao por saida
     head += struct.pack('<6I', len(kernels), len(images), NPASS, len(hipatch), len(consts), len(code))
     head += struct.pack('<7Q', L['TABLES'], L['MARK'], L['CONST'], L['STREAM'], L['UI'], L['IMAGES'], L['TOTAL'])
     head += struct.pack('<6i', flow_w, flow_h, NULL, NVAR, TABLE_SZ, int(round(FLOW_SCALE * 100)))
@@ -433,7 +464,9 @@ if os.environ.get('LSFG_PACK', '0') == '1':   # pacote binario do pipe (o elf pu
         t = ''.join(b[0] for b in p['binds']).encode(); r = [b[1] for b in p['binds']] + [0] * (16 - len(p['binds'])); pu = (p.get('push', []) + [0] * 6)[:6]
         body += struct.pack('<4B2H16s16h6I', p['k'], p['mode'], len(p['binds']), p.get('cap', 0), p['gx'], p['gy'], t, *r, *[x & 0xffffffff for x in pu])
     body += b''.join(struct.pack('<I', x) for x in hipatch)
+    code_start = len(head) + len(al4(body)) + len(al4(bytes(consts)))
     body = al4(body) + al4(bytes(consts)) + al4(bytes(code))
+    if EXTRA_REL: head = head[:12] + struct.pack('<I', code_start + EXTRA_REL) + head[16:]   # reserved: onde comecam as outras secoes
     with open(os.path.join(HERE, 'lsfg_pipe_%s.pack' % N.lower()), 'wb') as pf: pf.write(head + body)
     print('pacote: %d bytes (cabecalho %d)' % (len(head) + len(body), len(head)))
 img_total = sum(im['size'] for im in images)

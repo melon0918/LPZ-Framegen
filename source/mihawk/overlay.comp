@@ -13,6 +13,14 @@ layout(push_constant) uniform Params {
 	uint on;       // bit 0: desenha; bit 1: HDR (PQ): cores mais baixas, como o menu
 } pc;
 
+// (1440p) -DOVS=0.6667: o mesmo contador em 2/3 (as medidas abaixo sao em pixels 4K)
+#ifdef OVS
+#define SC(x) ((x) * OVS)
+#define US(x) ((x) / OVS)
+#else
+#define SC(x) (x)
+#define US(x) (x)
+#endif
 const ivec2 ORG = ivec2(48, 48);       // canto do painel (dentro da caixa antiga de 273 x 112)
 const vec2 PANEL = vec2(236.0, 108.0);
 const float RAD = 18.0;
@@ -66,18 +74,22 @@ int dig(uint v, int nd, int i) { uint pw = nd - i == 3 ? 100u : nd - i == 2 ? 10
 void main() {
 	if ((pc.on & 1u) == 0u) return;
 	ivec2 qi = ivec2(gl_GlobalInvocationID.xy);
-	if (qi.x >= int(PANEL.x) + 2 || qi.y >= int(PANEL.y) + 2) return;
-	vec2 q = vec2(qi) + 0.5;
+	if (qi.x >= int(SC(PANEL.x)) + 2 || qi.y >= int(SC(PANEL.y)) + 2) return;
+	vec2 q = US(vec2(qi) + 0.5);
 	float pd = sdBox(q - PANEL * 0.5, PANEL * 0.5, RAD);
-	float pa = clamp(0.5 - pd, 0.0, 1.0);
+	float pa = clamp(0.5 - SC(pd), 0.0, 1.0);
 	if (pa <= 0.0) return;
+	#ifdef OVS
+	ivec2 p = ivec2(vec2(ORG) * OVS) + qi;
+#else
 	ivec2 p = ORG + qi;
+#endif
 	vec3 bg = imageLoad(target, p).rgb;
 	float hdr = (pc.on & 2u) != 0u ? 0.58 : 1.0;
 	vec3 c = mix(bg, C_PANEL * hdr, pa);   // (0022) painel OPACO: no quadro gerado, o que a frame gen fez com os numeros embaixo (copias deslocadas) nao aparece
 	// faixa azul na esquerda (como o destaque do menu)
 	float bar = sdBox(q - vec2(11.0, PANEL.y * 0.5), vec2(2.5, PANEL.y * 0.5 - 22.0), 2.5);
-	c = mix(c, C_ACC * hdr, clamp(0.5 - bar, 0.0, 1.0) * pa);
+	c = mix(c, C_ACC * hdr, clamp(0.5 - SC(bar), 0.0, 1.0) * pa);
 	// qual texto cai neste pixel: so um glifo por pixel (o shader fica pequeno)
 	uint fg = min((pc.tela10 + 5u) / 10u, 999u), gm = min((pc.real10 + 5u) / 10u, 999u);
 	int nd = ndig(fg), ng = ndig(gm);
@@ -96,7 +108,7 @@ void main() {
 	else ch = i == 0 ? 13 : i == 1 ? 14 : i == 2 ? 15 : i == 3 ? 16 : -1;   // G A M E
 	if (ch >= 0 && l.y > -0.2 && l.y < 1.2) {
 		float d = glyph(ch, vec2(l.x - float(i) * adv - (adv - 0.6) * 0.5, l.y)) * h;   // (0023) glifo no meio da celula: o traco nao passa da borda (era cortado reto = "quadrado")
-		c = mix(c, col * hdr, clamp(h * (h == BIG ? 0.077 : 0.088) - d + 0.5, 0.0, 1.0));
+		c = mix(c, col * hdr, clamp(SC(h * (h == BIG ? 0.077 : 0.088) - d) + 0.5, 0.0, 1.0));
 	}
 	imageStore(target, p, vec4(c, 1.0));
 }

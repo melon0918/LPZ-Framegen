@@ -79,6 +79,8 @@ struct mh_state {
    * (HDR/SDR) ou o aviso de reset, a rotina para de gerar (as listas apontariam para a memoria antiga) ate o jogo reabrir */
   uint64_t disp_buf0, disp_buf1;
   uint32_t disp_reset, disp_fmt, disp_trip, disp_pad;
+  /* (0057) mais de um controle lido pelo jogo (ex.: controle virtual): ultimo estado de cada um; pad_buttons = OU deles */
+  uint32_t pad_h[4], pad_hb[4];
   uint8_t ui[MH_UI_BYTES];               /* copiado para va + MH_OFF_UI a cada quadro */
   /* Host-side ownership metadata. Append to preserve the in-game blob ABI. */
   uint64_t pad_chain_head;

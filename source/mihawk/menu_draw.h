@@ -155,7 +155,7 @@ static void md_segs(int right, int yc, int n, int k, int w) {
 static int md_row_h(const struct md_row *r) {
   switch (r->kind) {
     case MD_HEADER: return r->on ? 130 : 230;   /* (0026) on = cabecalho baixo (paginas internas) */ case MD_SECTION: return 64; case MD_PRESET: return 200; case MD_DESC: return 48;
-    case MD_HELP: return 64; case MD_FOOTER: return 110; case MD_GAP: return r->bar_n; default: return g_md_compact ? 80 : 100;
+    case MD_HELP: return 64; case MD_FOOTER: return 110; case MD_GAP: return r->bar_n; default: return g_md_compact > 1 ? 72 : g_md_compact ? 80 : 100;
   }
 }
 /* desenha a vista inteira; devolve a altura usada da imagem (painel + margens) */
@@ -164,6 +164,7 @@ static int md_render(uint32_t *buf, int w, int h, const struct md_view *v) {
   g_md_compact = 0;   /* (0025) pagina que nao cabe: linhas de opcao com 88 px */
   int ph = 0; for (int i = 0; i < v->n; i++) ph += md_row_h(&v->r[i]);
   if (ph + 70 > h - 2 * MD_MARGIN) { g_md_compact = 1; ph = 0; for (int i = 0; i < v->n; i++) ph += md_row_h(&v->r[i]); }
+  if (ph + 70 > h - 2 * MD_MARGIN) { g_md_compact = 2; ph = 0; for (int i = 0; i < v->n; i++) ph += md_row_h(&v->r[i]); }   /* (1440p) uma linha a mais em More settings: 72 px */
   ph += 70;                                                   /* folga embaixo */
   if (ph > h - 2 * MD_MARGIN) ph = h - 2 * MD_MARGIN;
   float X0 = MD_MARGIN, Y0 = MD_MARGIN, X1 = X0 + MD_PW, Y1 = Y0 + ph;
@@ -196,7 +197,7 @@ static int md_render(uint32_t *buf, int w, int h, const struct md_view *v) {
     } break;
     case MD_SECTION: md_text(&F_SMALL, x, yc + 10, r->label, 0, C_FAINT, 1); break;
     case MD_TOGGLE: case MD_VALUE: case MD_ACTION: case MD_LINK: {
-      if (r->sel) { int hh = g_md_compact ? 38 : 46; md_rrect(x - 30, yc - hh, xr + 30, yc + hh, 30, C_ACC, 0.22f); md_focus(x - 30, yc - hh, xr + 30, yc + hh, 30); }
+      if (r->sel) { int hh = g_md_compact > 1 ? 34 : g_md_compact ? 38 : 46; md_rrect(x - 30, yc - hh, xr + 30, yc + hh, 30, C_ACC, 0.22f); md_focus(x - 30, yc - hh, xr + 30, yc + hh, 30); }
       md_text(&F_LABEL, x, md_base(&F_LABEL, yc), r->label, 0, C_WHITE, 1);
       int vr = xr;
       if (r->kind == MD_TOGGLE) md_toggle(xr, yc, r->on);

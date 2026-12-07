@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <ps5/kernel.h>
+#include "../shared/lpz_notify.h"
 #include "../shared/shell_flags.h"
 #include "../shared/texture_cache.h"
 #include "../shared/pad_chain.h"
@@ -41,7 +42,11 @@ static uint64_t g_blob_addr;
 #include "blob_off.h"
 #include "font_bin.h"
 #include "overlay_k.h"   /* (0019) contador de FPS novo */
+#include "overlay_k_1440.h"   /* (1440p) o mesmo contador em 2/3 (overlay.comp -DOVS) */
+#include "overlay_k_1080.h"   /* (1080p) o mesmo contador em 1/2 */
 #include "guard_k.h"     /* (0021) Guard com o HUD que muda a 60 FPS */
+#include "guard_k_1440.h" /* (1440p) o mesmo Guard compilado para a saida 2560x1440 */
+#include "guard_k_1080.h" /* (1080p) o mesmo Guard compilado para a saida 1920x1080 */
 #ifndef MODE
 #define MODE 1
 #endif
@@ -55,15 +60,12 @@ extern const unsigned int WEIGHTS_LEN;
 
 typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[10]; char u2[0x3c]; } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
-int sceNotificationSend(int userId, bool isLogged, const char *payload);
 #ifndef LPZ_VERSION
 #define LPZ_VERSION "v1.2.1"
 #endif
 static void notify(const char *msg) {
-  char buf[768];
   char mv[300]; if (!strncmp(msg, "LPZ Framegen", 12)) { snprintf(mv, sizeof mv, "LPZ Framegen " LPZ_VERSION "%s", msg + 12); msg = mv; }   /* versao em toda notificacao */
-  snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
-  sceNotificationSend(0xFE, true, buf);
+  lpz_notify(msg);
 }
 /* (correcao 0007) kernel panic ao fechar o jogo: toda copia de/para a memoria do jogo (laco, menu e pagina web) confere
  * antes se o processo esta saindo. Pelo sysctl (o layout do inicio do kinfo_proc e o mesmo em todo firmware), sem offsets
@@ -358,6 +360,7 @@ static uint32_t build_stream(uint32_t *w, int k, int foto, int solo) {
 }
 /* envio pela area de passagem: copyin na memoria comum, a rotina no jogo copia para a GPU */
 static uint64_t g_stg; static uint32_t g_seq;
+static int lp_out_1440(void), lp_out_1080(void), lp_out_small(void);   /* (1440p/1080p) lsfg_build.h */
 /* (0040) a rotina ja parou (pedido de parada, tela do jogo mudou ou memoria devolvida): nada mais vai para o va/stg dela,
  * que podem ja ter sido devolvidos ao sistema e reaproveitados pelo jogo */
 static int fg_stopped(pid_t pid) {
@@ -378,6 +381,11 @@ static int upload(pid_t pid, uint64_t va, const void *src, uint64_t len, FILE *f
     int w = 0; uint32_t d = 0;
     for (; w < 1000; w++) { usleep(2000); kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, copy_done), &d, 4); if (d == seq) break; }   /* (0027) 2 ms */
     if (d != seq) rc = -2;
+    if (d != seq && lp_out_small()) {   /* (1440p, do thegl0w e1d36a8) nenhum quadro rodou a copia em 2 s (o jogo travou): cancela o
+                                        * pedido, senao uma copia atrasada poria os dados do PROXIMO envio no endereco deste */
+      uint32_t dn = 0; kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, copy_done), &dn, 4);
+      kernel_proc_copyin(pid, &dn, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, copy_seq), 4); g_seq = dn;
+    }
     done += n;
   }
   fprintf(f, "envio %-8s %8lu bytes -> %#lx rc=%d\n", what, len, va, rc);
@@ -602,6 +610,13 @@ static int dp_probe(pid_t pid, int k, uint64_t a, uint32_t w, uint32_t h, uint32
 }
 static int ext_ready(void) { return g_ext_addr[0] && g_ext_addr[1] && g_ext_cnt[0] >= 30 && g_ext_cnt[1] >= 60; }
 static const char *g_why = "";   /* (0042) motivo curto para o aviso de parada */
+/* (1440p, do thegl0w) tamanho maximo da textura de vetores/profundidade que cada pipe aceita (os vg_* indexam y * EW + x):
+ * os pipes de 60% (LH50, LG50, MG) ate 2304x1296, MG1440 ate a cena de fabrica 2/3 de uma saida 1440p (2560x1440), os outros 67% */
+static void ext_max(const struct lp_pipe *p, uint32_t *w, uint32_t *h) {
+  int p60 = p == &LH50 || p == &LG50 || p == &MG;
+  *w = p == &MG1440 ? 2560u : p == &MG1080 ? 1920u : p60 ? 2304u : 2580u; *h = p == &MG1440 ? 1440u : p == &MG1080 ? 1080u : p60 ? 1296u : 1452u;
+  if (p == &LG50 && lp_out_1440()) { *w = 2560u; *h = 1440u; } else if (p == &LG50 && lp_out_1080()) { *w = 1920u; *h = 1080u; }   /* (06/12) Lossless + Guard na saida menor */   /* (1080p) a cena nativa ate 1920x1080 */
+}
 static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
   g_va = s->va; g_lp = LP_PIPES[s->pipe_kind - 1];
   g_vg_hold = 0;
@@ -615,7 +630,8 @@ static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
      * normal (o mesmo que roda depois da intro) e so libera com as texturas estaveis numa nova busca. */
     g_vg_hold = 1; g_vg_early = 1; fprintf(f, "vetores do jogo: prontos ja na montagem (intro pulada?): frame gen espera o jogo assentar\n");
   }
-  if (g_lp->need_ext && (!g_ext_addr[0] || !g_ext_addr[1] || g_ext_w[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 2304u : 2580u) || g_ext_h[0] > ((g_lp == &LH50 || g_lp == &LG50 || g_lp == &MG) ? 1312u : 1452u))) {   /* 1312: a textura provisoria da tela de carregamento em 60% (2304x1312, issue #11) */
+  uint32_t emw, emh; ext_max(g_lp, &emw, &emh); if (emh != 1452u) emh += 16;   /* +16: a textura provisoria da tela de carregamento em 60% (2304x1312, issue #11) */
+  if (g_lp->need_ext && (!g_ext_addr[0] || !g_ext_addr[1] || g_ext_w[0] > emw || g_ext_h[0] > emh)) {
     fprintf(f, "vetores do jogo: texturas fora do previsto (%ux%u)\n", g_ext_w[0], g_ext_h[0]);
     g_why = "（不支持当前机型或游戏版本）";   /* (0042) */
     /* (0048) seguranca da 0046: com o 1080p do VI-Patch ligado, se mesmo assim a resolucao nao ficou a do LPZ, o aviso diz
@@ -624,36 +640,44 @@ static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
     remove("/data/lpz/modo_em_teste");   /* recusa de proposito: nao e queda (a protecao nao deve trocar de modo) */
     return 0; }
   /* (0019) contador novo: o codigo vai num espaco livre da alocacao (depois da fonte; senao, a sobra da area de codigo) */
-  static uint32_t ovk[sizeof OVK_CODE / 4];
+  static uint32_t ovk[(sizeof OVK_CODE > sizeof OVK1440_CODE ? sizeof OVK_CODE : sizeof OVK1440_CODE) / 4];
+  _Static_assert(sizeof OVK1080_CODE <= sizeof ovk, "OVK1080");
+  const size_t ovk_len = OUT_SZ(OVK);   /* (1440p/1080p) */
   g_ovk = -1;
   for (uint32_t i = 0; i < g_lp->npasses; i++) if (lp_is_ov(&g_lp->passes[i])) { g_ovk = g_lp->passes[i].k; break; }
   if (g_ovk >= 0) {
     uint64_t a = (g_lp->off_ui + 4096 + FONT_LEN + 255) & ~255ULL, lim = g_lp->off_images;
     if (s->pipe_kind == 9 && lim > MH_OFF_DBL) lim = MH_OFF_DBL;                   /* MihawkGen: as listas duplas ficam ali */
-    if (a + sizeof OVK_CODE > lim) { a = ((uint64_t)g_lp->code_len + 255) & ~255ULL; lim = g_lp->off_tables; }
-    if (a + sizeof OVK_CODE <= lim) {
-      memcpy(ovk, OVK_CODE, sizeof ovk);
-      for (unsigned j = 0; j < sizeof OVK_HI / 2; j++) ovk[OVK_HI[j]] = (ovk[OVK_HI[j]] & 0xffff0000u) | ((uint32_t)(g_va >> 32) & 0xffffu);
+    if (a + ovk_len > lim) { a = ((uint64_t)g_lp->code_len + 255) & ~255ULL; lim = g_lp->off_tables; }
+    if (a + ovk_len <= lim) {
+      const uint32_t *oc = OVK_SEL(CODE); const uint16_t *oh = OVK_SEL(HI);
+      unsigned nh = OUT_NHI(OVK);
+      memcpy(ovk, oc, ovk_len);
+      for (unsigned j = 0; j < nh; j++) ovk[oh[j]] = (ovk[oh[j]] & 0xffff0000u) | ((uint32_t)(g_va >> 32) & 0xffffu);
       g_ovk_off = a;
     } else g_ovk = -1;
   }
   fprintf(f, "contador de FPS: %s\n", g_ovk >= 0 ? "novo" : "o do pacote (sem espaco para o novo)");
   /* (0021) Guard novo: logo depois do contador, no mesmo espaco livre; so se o passe e o kernel batem com o Guard v1.2.1 */
-  static uint32_t gdk[sizeof GDK_CODE / 4];
+  /* (1440p) com o pipe 1440p o Guard trocado e o compilado para 2560x1440 (GDK1440), nunca o de 4K */
+  static uint32_t gdk[(sizeof GDK_CODE > sizeof GDK1440_CODE ? sizeof GDK_CODE : sizeof GDK1440_CODE) / 4];
+  _Static_assert(sizeof GDK1080_CODE <= sizeof gdk, "GDK1080");
+  const uint32_t *gdk_code = GDK_SEL(CODE); const uint16_t *gdk_hi = GDK_SEL(HI);
+  const size_t gdk_len = OUT_SZ(GDK), gdk_nhi = OUT_NHI(GDK);
   g_gdk = -1;
   for (uint32_t i = 0; i < g_lp->npasses; i++) if (lp_is_guard(&g_lp->passes[i])) { g_gdk = g_lp->passes[i].k; break; }
-  if (g_gdk >= 0 && (g_lp->kernels[g_gdk].npush != 2 || g_lp->kernels[g_gdk].scratch || ((g_lp->kernels[g_gdk].rsrc2 >> 1) & 31) != ((GDK_R2 >> 1) & 31))) g_gdk = -1;
+  if (g_gdk >= 0 && (g_lp->kernels[g_gdk].npush != 2 || g_lp->kernels[g_gdk].scratch || ((g_lp->kernels[g_gdk].rsrc2 >> 1) & 31) != ((GDK_SEL(R2) >> 1) & 31))) g_gdk = -1;
   if (g_gdk >= 0 && g_ovk >= 0) {
-    uint64_t a = (g_ovk_off + sizeof OVK_CODE + 255) & ~255ULL, lim = g_lp->off_images;
+    uint64_t a = (g_ovk_off + ovk_len + 255) & ~255ULL, lim = g_lp->off_images;
     if (s->pipe_kind == 9 && lim > MH_OFF_DBL) lim = MH_OFF_DBL;
     if (g_ovk_off < g_lp->off_tables) lim = g_lp->off_tables;                       /* o contador foi para a sobra do codigo */
-    if (a + sizeof GDK_CODE <= lim) {
-      memcpy(gdk, GDK_CODE, sizeof gdk);
-      for (unsigned j = 0; j < sizeof GDK_HI / 2; j++) gdk[GDK_HI[j]] = (gdk[GDK_HI[j]] & 0xffff0000u) | ((uint32_t)(g_va >> 32) & 0xffffu);
+    if (a + gdk_len <= lim) {
+      memcpy(gdk, gdk_code, gdk_len);
+      for (unsigned j = 0; j < gdk_nhi; j++) gdk[gdk_hi[j]] = (gdk[gdk_hi[j]] & 0xffff0000u) | ((uint32_t)(g_va >> 32) & 0xffffu);
       g_gdk_off = a;
     } else g_gdk = -1;
   } else g_gdk = -1;
-  fprintf(f, "Guard: %s\n", g_gdk >= 0 ? "novo (HUD que muda a 60 FPS)" : "o do pacote");
+  fprintf(f, "Guard: %s%s\n", g_gdk >= 0 ? "novo (HUD que muda a 60 FPS)" : "o do pacote", g_gdk >= 0 && GDK_IS1440() ? ", 1440p" : g_gdk >= 0 && GDK_IS1080() ? ", 1080p" : "");
   uint64_t tbl_bytes = 2ULL * LP_NVAR * g_lp->npasses * (uint64_t)g_lp->table_sz;
   uint8_t *code = malloc(g_lp->code_len), *tables = calloc(1, tbl_bytes), *streams = calloc(1, 8 * MH_STREAM_SLOT);
   if (!code || !tables || !streams) { free(code); free(tables); free(streams); return 0; }
@@ -679,8 +703,8 @@ static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
   static uint8_t zero[0x10000];
   int ok = !big &&
            upload(pid, g_va, code, g_lp->code_len, f, "codigo") == 0 &&
-           (g_ovk < 0 || upload(pid, g_va + g_ovk_off, ovk, sizeof ovk, f, "contador") == 0) &&
-           (g_gdk < 0 || upload(pid, g_va + g_gdk_off, gdk, sizeof gdk, f, "guard") == 0) &&
+           (g_ovk < 0 || upload(pid, g_va + g_ovk_off, ovk, ovk_len, f, "contador") == 0) &&
+           (g_gdk < 0 || upload(pid, g_va + g_gdk_off, gdk, gdk_len, f, "guard") == 0) &&
            upload(pid, g_va + g_lp->off_tables, tables, tbl_bytes, f, "tabelas") == 0 &&
            upload(pid, g_va + g_lp->off_mark, zero, 0x1000, f, "marcas") == 0 &&
            upload(pid, g_va + g_lp->off_const, g_lp->consts, g_lp->consts_len, f, "constantes") == 0 &&
@@ -696,6 +720,10 @@ static int lsfg_upload(pid_t pid, FILE *f, struct mh_state *s) {
 }
 static int pipe_upload(pid_t pid, FILE *f, struct mh_state *s) {
   g_vg_hold = 0;
+  if (!lp_out_ok(s->pipe_kind)) {   /* (1440p) swapchain 1440p: so o MihawkGen + Guard tem pipe para ela */
+    fprintf(f, "modo %u sem pipe para a saida %ux%u: recusado\n", s->pipe_kind, g_out_w, g_out_h);
+    notify("LPZ：1440p 模式下仅支持 MihawkGen + 防护，请在菜单中选择"); return 0;
+  }
   if (s->pipe_kind >= 1 && s->pipe_kind <= LP_NPIPES) return lsfg_upload(pid, f, s);
   int ok = 0;
   uint8_t *code = malloc(sizeof MP_CODE), *tables = calloc(1, 0x20000), *streams = calloc(1, 5 * MH_STREAM_SLOT);
@@ -762,6 +790,38 @@ static void space_report(FILE *f, struct mh_state *s) {
  * profundidade (32_FLOAT, arranjo Z) do tamanho de tela; fica com a mais referenciada de cada */
 static uint64_t g_dp_good;   /* profundidade que ja mostrou conteudo com o jogo rodando: TRAVADA (nunca mais troca) */
 #define DP_KNOWN 0x105e820000ULL   /* a profundidade do jogo dirigindo (mesmo endereco em todas as sessoes; a outra e a do menu) */
+/* (1440p nativo, do thegl0w 928b7ba) a camada do HUD no 1440p nativo (mesmo endereco nas sessoes p27 e p29, como o DP_KNOWN) */
+#define HUD_KNOWN_NAT 0xfbe7460000ULL
+/* (1440p nativo, do thegl0w 643f57c) p27, p29 e p32 morreram com a GPU parada no vg_ext, o 1o passe que le as texturas do jogo
+ * pelos descritores achados na varredura. No nativo nao ha endereco de profundidade conhecido: um descritor velho cuja
+ * memoria o jogo ja nao mapeia derruba a GPU. Cada textura escolhida tem que estar dentro da memoria mapeada do jogo
+ * (entradas seguidas do vmmap); a que nao estiver sai (vetores/profundidade: a frame gen espera). */
+static int vm_covers(pid_t pid, uint64_t a, uint64_t len) {   /* 1 coberto, 0 nao, -1 nao deu para saber */
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid}; size_t sz = 0;
+  if (sysctl(mib, 4, NULL, &sz, NULL, 0)) return -1;
+  sz = sz * 4 / 3; char *map = malloc(sz); if (!map) return -1;
+  if (sysctl(mib, 4, map, &sz, NULL, 0)) { free(map); return -1; }
+  uint64_t end = a + len;
+  for (int hop = 0; hop < 256 && a < end; hop++) {
+    int adv = 0;
+    for (char *p = map; p < map + sz;) {
+      struct kinfo_vmentry *e = (struct kinfo_vmentry *)p; if (e->kve_structsize <= 0) break; p += e->kve_structsize;
+      if (a >= e->kve_start && a < e->kve_end) { a = e->kve_end; adv = 1; break; }
+    }
+    if (!adv) break;
+  }
+  free(map); return a >= end;
+}
+static int ext_mapped(pid_t pid, FILE *f, int e) {
+  if (!g_ext_addr[e]) return 1;
+  uint64_t bpp = (e >= 2 && e <= 5 && g_ext_fmt[e] == 71) ? 8 : 4, len = ((uint64_t)g_ext_w[e] * g_ext_h[e] * bpp + 0xffff) & ~0xffffULL;
+  int r = vm_covers(pid, g_ext_addr[e], len), rm = 1;
+  uint64_t meta = (uint64_t)(g_ext_desc[e][7] & 0x00ffffffu) << 16;   /* metadados de compressao (palavra 7 do descritor) */
+  if (meta) rm = vm_covers(pid, meta, 0x10000);
+  if (rm == 0) fprintf(f, "  textura %d %#lx: metadados %#lx fora da memoria mapeada (so aviso)\n", e, g_ext_addr[e], meta);
+  if (r == 0) { fprintf(f, "  textura %d %#lx (%ux%u) fora da memoria mapeada do jogo: descartada\n", e, g_ext_addr[e], g_ext_w[e], g_ext_h[e]); return 0; }
+  return 1;
+}
 struct ext_c { uint64_t base; uint32_t fmt, sw, w, h, n, d[8]; uint64_t descriptor_at; };
 #define LPZ_POWER_POLL_MS 20
 
@@ -776,7 +836,6 @@ static int poll_power_detach(void) {
 static int stop_game_work(pid_t pid) {
   return poll_power_detach() || game_state(pid) != 0;
 }
-
 static int ext_scan(pid_t pid, FILE *f) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid}; size_t sz = 0;
   if (sysctl(mib, 4, NULL, &sz, NULL, 0)) return 0;
@@ -818,6 +877,12 @@ static int ext_scan(pid_t pid, FILE *f) {
         uint32_t w = ((w2 & 0x3fff) << 2 | w1 >> 30) + 1, h = ((w2 >> 14) & 0x3fff) + 1;
         if (w < 1280 || h < 720 || w > 3840 || h > 2160 || (long)w * 9 - (long)h * 16 > (long)w / 8 || (long)h * 16 - (long)w * 9 > (long)w / 8) continue;
         uint64_t base = ((uint64_t)wv[i] << 8) | ((uint64_t)(w1 & 0xff) << 40);
+        /* (0056, do thegl0w, fork true-1440p b5834ca) palavras 6-7 tem que parecer de descritor: palavra 6 so bits 16-23
+         * (0x7b0000 / 0x6b0000 / 0x280000), palavra 7 zero ou os metadados de compressao logo depois da textura (ate 256 MB).
+         * Uma copia de 8 palavras com lixo depois das 6 primeiras e o bit 20 ligado substituia a certa (regra do HDR abaixo) e
+         * a GPU lia metadados de endereco errado. Nos reports: 10 de 113 sessoes escolheram um desses (quadradinhos, #79) */
+        { uint32_t w6 = wv[i + 6], w7 = wv[i + 7]; uint64_t meta = (uint64_t)(w7 & 0x00ffffffu) << 16;
+          if ((w6 & 0xff00ffffu) || (w7 && ((w7 & 0xff000000u) || meta <= base || meta - base > 0x10000000ULL))) continue; }
         int j; for (j = 0; j < nc; j++) if (c[j].base == base && c[j].fmt == fmt) { c[j].n++;
           /* (30/11, HDR) a mesma textura aparece com 2 descritores (palavra 6 = 0x7b0000 e 0x6b0000). Em SDR o 1o achado era
            * o 0x7b e os vetores vinham certos; em HDR o 1o e o 0x6b e vinham com lixo. Fica o que tem o bit 20. */
@@ -861,10 +926,25 @@ static int ext_scan(pid_t pid, FILE *f) {
   /* candidatas a cena sem HUD: texturas de cor 4K (fora os buffers de tela), as 4 mais referenciadas */
   uint64_t hud_prev = g_ext_addr[2];   /* (0027) a camada do HUD ja escolhida fica, se ainda estiver entre as candidatas */
   for (int e = 2; e < 6; e++) g_ext_addr[e] = 0;
+  /* (1440p, do thegl0w) no nativo o pos/UI e a camada do HUD sao do tamanho da saida (2560x1440); sem nativo, 4K */
+  const uint32_t hw = g_native ? g_out_w : 3840u, hh = g_native ? g_out_h : 2160u;
   for (int e = 2; e < 6; e++) {
     int bj = -1;
+    if (e == 2 && g_native) {   /* (928b7ba) no jogo as texturas 2560x1440 da propria cena (G-buffer) tem mais referencias que a
+                                 * camada do HUD: a mais referenciada virava cena e o HUD entortava (p29). Fica o endereco
+                                 * conhecido, senao a escolha anterior enquanto existir */
+      int prev = -1;
+      for (int j = 0; j < nc; j++) {
+        if (c[j].fmt != 56 || c[j].w != hw || c[j].h != hh) continue;
+        if (c[j].base == HUD_KNOWN_NAT) { bj = j; break; }
+        if (hud_prev && c[j].base == hud_prev && c[j].n >= 3) prev = j;
+      }
+      if (bj < 0) bj = prev;
+      if (bj >= 0) fprintf(f, "  camada do HUD (1440p nativo): %#lx %s\n", c[bj].base, c[bj].base == HUD_KNOWN_NAT ? "(endereco conhecido)" : "(a mesma de antes)");
+    }
+    if (bj < 0)
     for (int j = 0; j < nc; j++) {
-      if (!(c[j].fmt == 56 || (e > 2 && (c[j].fmt == 50 || c[j].fmt == 36 || c[j].fmt == 71))) || c[j].w != 3840 || c[j].h != 2160) continue;   /* a 1a (camada do HUD) e RGBA8 */
+      if (!(c[j].fmt == 56 || (e > 2 && (c[j].fmt == 50 || c[j].fmt == 36 || c[j].fmt == 71))) || c[j].w != hw || c[j].h != hh) continue;   /* a 1a (camada do HUD) e RGBA8 */
       if (c[j].base == g_game[0] || c[j].base == g_game[1] || c[j].base == g_gen) continue;
       int used = 0; for (int q = 2; q < e; q++) if (g_ext_addr[q] == c[j].base) used = 1;
       if (!used && (bj < 0 || c[j].n > c[bj].n)) bj = j;
@@ -892,6 +972,14 @@ static int ext_scan(pid_t pid, FILE *f) {
   g_ext_addr[6] = 0;
   if (alt >= 0) { g_ext_descriptor_at[6] = c[alt].descriptor_at; g_ext_addr[6] = c[alt].base; g_ext_w[6] = c[alt].w; g_ext_h[6] = c[alt].h; g_ext_sw[6] = c[alt].sw; for (int q = 0; q < 8; q++) g_ext_desc[6][q] = c[alt].d[q];
                   fprintf(f, "  outra candidata a profundidade: %#lx\n", g_ext_addr[6]); }
+  if (g_native) {   /* (643f57c) calibracao: o buffer de tela do proprio jogo tem que aparecer mapeado, senao o vmmap nao lista a memoria da GPU */
+    int cal = g_game[0] ? vm_covers(pid, g_game[0], (uint64_t)g_out_w * g_out_h * 4) : -1, bad = 0;
+    if (cal != 1) fprintf(f, "  conferencia da memoria: o buffer de tela %#lx nao aparece no mapa (%d): conferencia desligada\n", g_game[0], cal);
+    else {
+      for (int e = 0; e <= 6; e++) if (!ext_mapped(pid, f, e)) { g_ext_addr[e] = 0; if (!e) g_ext_addr[7] = g_ext_addr[8] = 0; if (e < 2) { g_ext_cnt[e] = 0; best[e] = -1; } bad++; }
+      fprintf(f, "  texturas conferidas na memoria mapeada: %s\n", bad ? "alguma descartada" : "todas ok");
+    }
+  }
   return best[0] >= 0 || best[1] >= 0;
 
 interrupted:
@@ -907,6 +995,23 @@ static int lsfg_rebuild(pid_t pid, FILE *f, struct mh_state *s) {
   if (!tables || !streams) { free(tables); free(streams); return 0; }
   for (int k = 0; k < 2; k++) for (int h = 0; h < LP_NVAR; h++) for (uint32_t p = 0; p < g_lp->npasses; p++)
     lp_build_table((uint32_t *)(tables + ((uint64_t)(k * LP_NVAR + h) * g_lp->npasses + p) * (uint64_t)g_lp->table_sz), &g_lp->passes[p], k);
+  /* (1440p, do thegl0w e1d36a8) frame gen ligada: as tabelas e listas eram reescritas no lugar com a GPU podendo rodar elas.
+   * No nativo as candidatas a HUD mudam quase toda busca (p29 t=120: GPU parou no vg_ext logo depois das tabelas, o jogo
+   * fechou). Pausa antes: a lista "so o jogo" nao usa esses descritores; depois de 3 dela, nenhuma lista normal esta
+   * rodando. Envio que falhar deixa a frame gen em pausa (g_rb_hold) e o laco tenta de novo; volta so com um completo. */
+  if (lp_out_small() && s->stage == 5) {
+    int32_t z = 0; uint32_t s0 = 0, s1 = 0; int i;
+    kernel_proc_copyin(pid, &z, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, fg_on), 4); g_rb_hold = 1;
+    kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, solo_frames), &s0, 4);
+    for (i = 0; i < 50; i++) { usleep(10000); kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, solo_frames), &s1, 4); if (s1 - s0 >= 3) break; }
+    usleep(20000);
+    fprintf(f, "  refazer: frame gen em pausa (%u quadros so do jogo em %d0 ms)\n", s1 - s0, i + 1);
+  }
+  if (g_native && (!g_ext_addr[0] || !g_ext_addr[1])) {   /* (643f57c) vetores ou profundidade descartados (fora do mapa): nada para rodar */
+    if (s->stage == 5) g_rb_hold = 1;
+    fprintf(f, "  refazer: sem vetores ou profundidade validos, frame gen fica em pausa (nova busca em 5 s)\n");
+    free(tables); free(streams); return 0;
+  }
   int ok = upload(pid, g_va + g_lp->off_tables, tables, tbl_bytes, f, "tabelas") == 0;
   if (ok && g_lp->need_ext) {                            /* o tamanho da textura do jogo vai nas listas (push) */
     for (int k = 0; k < 2; k++) {
@@ -920,6 +1025,10 @@ static int lsfg_rebuild(pid_t pid, FILE *f, struct mh_state *s) {
     if (ok) pipe_publish(pid, s);
   }
   free(tables); free(streams);
+  if (g_rb_hold) {
+    if (ok) { g_rb_hold = 0; apply_live(pid); }   /* completo: a frame gen volta como o menu diz */
+    else fprintf(f, "  refazer falhou: frame gen fica em pausa, nova tentativa em 5 s\n");
+  }
   return ok;
 }
 /* captura (diagnostico): no proximo quadro a secao de captura roda; depois copia os 3 recortes para arquivos */
@@ -944,8 +1053,10 @@ static int cap_once(pid_t pid, FILE *f, struct mh_state *s, const char *pre, int
   static const char *nome3[8] = {"anterior", "atual", "gerado", "gerado_zoom", "profundidade", "vetores", "x", "x"};
   static const char *nome1[8] = {"anterior", "atual", "vetores", "profundidade", "prof_anterior", "x", "x", "x"};
   static const char *nome5[8] = {"gerado", "zoom_gerado", "zoom_atual", "legenda_gerado", "hud", "profundidade", "x", "x"};
-  const char *const *nome = lp == &LPCAP ? nome1 : (lp == &MG || lp == &LG50) ? nome5 : (lp == &VGP || lp == &LH50) ? nome2 : nome0;
-  uint8_t *b = malloc(2304 * 1296 * 4); if (!b) return 0;
+  const char *const *nome = IS_LPCAP(lp) ? nome1 : (IS_MG(lp) || lp == &LG50) ? nome5 : (lp == &VGP || lp == &LH50) ? nome2 : nome0;
+  size_t bmax = 2304 * 1296 * 4;   /* (1440p) ou a maior captura do pipe */
+  for (int j = 0; j < 8; j++) if (lp->cap_img[j]) { size_t n = (size_t)lp->images[lp->cap_img[j]].w * lp->images[lp->cap_img[j]].h * 4; if (n > bmax) bmax = n; }
+  uint8_t *b = malloc(bmax); if (!b) return 0;
   for (int j = 0; j < 8; j++) {
     if (!lp->cap_img[j]) continue;
     uint64_t a = s->va + lp->off_images + lp->images[lp->cap_img[j]].off;
@@ -1028,6 +1139,11 @@ static void enforce_needs(pid_t pid, FILE *f, uint64_t calls) {
   static const uint8_t RES_TAIL[13] = {0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0x89, 0x87, 0x94, 0x00, 0x00, 0x00, 0xc3};
   float fv = RES_VAL[g_res_boot] / 100.0f;
   uint8_t want[18]; want[0] = 0xb8; memcpy(want + 1, &fv, 4); memcpy(want + 5, RES_TAIL, 13);
+  /* (1440p/1080p) a escala que o boot3 usou: nativo = res1440n_pct (sempre escrita); saida 1440p sem nativo = res_1440 abaixo de
+   * 2/3, senao a do jogo (67 = original, nunca acima: 0.67 crashou) */
+  if (lp_out_1080() && g_native) { fv = res1080n_pct() / 100.0f; memcpy(want + 1, &fv, 4); }   /* (1080p) a mesma conta do boot3 */
+  else if (lp_out_1440() && g_native) { fv = res1440n_pct() / 100.0f; memcpy(want + 1, &fv, 4); }
+  else if (lp_out_1440()) { if (res1440_pct() >= 67) memcpy(want, RES_ORIG, 18); else { fv = res1440_pct() / 100.0f; memcpy(want + 1, &fv, 4); } }
   uint8_t cur[18]; int fix_mb[2] = {0, 0}, fix_res = 0;
   for (int i = 0; i < 2; i++) if (!kernel_proc_copyout(pid, BASE + MB_RVA[i], cur, 6) && !memcmp(cur, MB_ORIG, 6)) fix_mb[i] = 1;
   if (!kernel_proc_copyout(pid, BASE + 0x62eadc0u, cur, 18) && memcmp(cur, want, 18) &&
@@ -1342,7 +1458,7 @@ int main(void) {
   g_diag.prev_end = prev_end;   /* (0011) */
   if (prev_end >= 0) fprintf(f, "carga anterior: %s (log em LPZ_LOG_prev.txt)\n", prev_end ? "terminou normal" : "terminou no meio (queda, kernel panic, repouso ou console desligado)");
 #ifdef NO_LSFG
-  { char why[96]; g_has_lsfg = lp_pack_load("/data/lpz/lossless.pack", why, sizeof why); snprintf(g_pack_msg, sizeof g_pack_msg, "%s", why); }   /* Lossless do proprio jogador */
+  { char why[96]; g_has_lsfg = lp_pack_load("/data/lpz/lossless.pack", why, sizeof why, 0); snprintf(g_pack_msg, sizeof g_pack_msg, "%s", why); }   /* Lossless do proprio jogador */
 #endif
   settings_load(); player_id_load();
   if (!access(MODE_GUARD, F_OK)) {                     /* a ultima montagem de modo nao chegou aos 15 s: caiu */
@@ -1370,6 +1486,43 @@ int main(void) {
   if (!is_reattach) clear_texture_cache();
   uint8_t cur[5]; kernel_proc_copyout(pid, HOOK, cur, 5);
   if (memcmp(cur, ORIG, 5)) { fprintf(f, "gancho ocupado\n"); fclose(f); notify("LPZ：钩子已被占用"); return 1; }
+  /* (1440p, do thegl0w) tamanho da saida = a swapchain do jogo: o CSettingsManager::ApplySettings copia para estas globais
+   * antes de iniciar o video (o launcher nos chama depois dos buffers de tela registrados). Com o 1440p do boot3 (saida=1440)
+   * fica 2560x1440: os pipes 1440p entram no lugar dos 4K. Qualquer outro valor (ou nao lido) = 4K como antes (so vai
+   * para o log: o caminho 4K nao muda). */
+  { uint32_t ow = 0, oh = 0;
+    if (kernel_proc_copyout(pid, BASE + 0xe7bba84, &ow, 4) || kernel_proc_copyout(pid, BASE + 0xe7bba88, &oh, 4)) ow = oh = 0;
+    fprintf(f, "saida do jogo (swapchain): %ux%u\n", ow, oh);
+    uint32_t mt0[2] = {0, 0};   /* (06/12) sem a tabela de modos nativa os buffers de tela do jogo sao 4K (3840x2160), mesmo com a
+                                 * swapchain dizendo 2560x1440: lido no console (HDR, nativo=0), o jogo redesenha os 32 MB inteiros
+                                 * a cada quadro. Os pipes de 1440p escreviam so os primeiros 14 MB do 3o buffer: a parte de baixo
+                                 * da tela ficava preta nos quadros gerados. Sem a tabela: pipes de 4K, como no 4K normal */
+    int nat0 = !kernel_proc_copyout(pid, BASE + 0x9aaacc0, mt0, 8) && mt0[0] == ow && mt0[1] == oh;
+    uint8_t fmt0 = 0; kernel_proc_copyout(pid, MH_FMT_ADDR, &fmt0, 1);
+    /* (06/12) HDR (formato 24): mesmo com a tabela nativa o jogo desenha os buffers de tela em 4K (lido no console: os 32 MB
+     * mudam a cada quadro). Com os pipes de 1440p a parte de baixo dos quadros gerados ficava preta e o menu saia picado.
+     * Em HDR: pipes de 4K; a cena continua no tamanho nativo (boot3) */
+    if (nat0 && fmt0 == 24 && ((ow == 2560 && oh == 1440) || (ow == 1920 && oh == 1080))) {   /* qualquer TV: em HDR o jogo desenha 4K */
+      fprintf(f, "saida %ux%u nativa em HDR: buffers de tela 4K, pipes de 4K\n", ow, oh); nat0 = 0; mt0[0] = mt0[1] = 0; }
+    else if (((ow == 2560 && oh == 1440) || (ow == 1920 && oh == 1080)) && !nat0)
+      fprintf(f, "saida %ux%u sem a tabela de modos nativa (%ux%u): buffers de tela 4K, pipes de 4K\n", ow, oh, mt0[0], mt0[1]);
+    if (((ow == 2560 && oh == 1440) || (ow == 1920 && oh == 1080)) && nat0) {   /* (1080p) a mesma coisa para 1920x1080 */
+      int r = (int)oh;
+      lp_set_output(ow, oh); g_out_res = r; fprintf(f, "saida %dp: pipes de %ux%u; motion blur desligado\n", r, ow, oh);
+      if (g_has_lsfg) {   /* (06/12) Lossless + Guard: a secao do pacote para esta saida */
+        char why[96]; g_has_lsfg = lp_pack_load("/data/lpz/lossless.pack", why, sizeof why, (uint32_t)r); snprintf(g_pack_msg, sizeof g_pack_msg, "%s", why);
+        fprintf(f, "pacote do Lossless para %dp: %s\n", r, g_pack_msg); }
+      if (!lp_out_ok(want_kind())) {   /* (6cfa5c0, so a parte do modo) modo gravado sem pipe nessa saida: roda o MihawkGen + Guard */
+        fprintf(f, "modo %d sem pipe %dp: fica o MihawkGen + Guard nesta sessao\n", g_set.modo, r); g_set.modo = 7; }
+      uint32_t mt[2] = {0, 0};   /* boot3 nativo: a constante da tabela de modos de video {3840,2160} virou o tamanho da saida */
+      g_native = !kernel_proc_copyout(pid, BASE + 0x9aaacc0, mt, 8) && mt[0] == ow && mt[1] == oh;
+      fprintf(f, "tabela de modos de video: %ux%u (%s)\n", mt[0], mt[1], g_native ? "nativo: HUD e pos do tamanho da saida" : "tela 4K: HUD e pos em 4K");
+      int np = r == 1080 ? res1080n_pct() : res1440n_pct();
+      if (g_native) fprintf(f, "escala da cena (%dp nativo): %d%% = %ux%u\n", r, np, ow * np / 100, oh * np / 100);
+    } }
+  /* (0060) pedido do usuario: o aviso "game detected" sai na abertura do jogo e o PS5 quase nunca mostra (tela de inicio);
+   * ate o "60 FPS ON" nao havia nada. Este sai ~10 s depois, ja nas telas de carregamento */
+  if (!is_reattach) notify("LPZ：正在加载 60 FPS，加载完成后自动开启");
   struct mh_state s; memset(&s, 0, sizeof s);
   s.fn_dmsize  = sym(pid, "libkernel.sprx", "sceKernelGetDirectMemorySize");
   s.fn_alloc   = sym(pid, "libkernel.sprx", "sceKernelAllocateDirectMemory");
@@ -1423,8 +1576,13 @@ int main(void) {
     return 1; }
   /* (0019) piso de tempo por entrega do jogo: 28 ms em rdtsc (o jogo e 30 FPS = 33 ms; 60 FPS = velocidade 2x) */
   if (!g_tsc_mhz) { uint64_t a0 = rd_tsc(); usleep(200000); g_tsc_mhz = (rd_tsc() - a0) / 200000.0; }
-  g_min_ticks = s.fn_usleep && access("/data/lpz/sem_piso", F_OK) ? (uint64_t)(28.0 * 1000.0 * g_tsc_mhz) : 0;   /* ligado pelo ov_update */
-  fprintf(f, "piso por quadro do jogo: %s (relogio %.1f MHz)\n", g_min_ticks ? "28 ms com a frame gen gerando" : "desligado (/data/lpz/sem_piso)", g_tsc_mhz);
+  /* (0052) 28 -> 32,5 ms. Reports da v1.3.3 (NEH74W 48% de tropecos, 5H4FJL 15%): com um patch de 60 FPS (VI-Patch, XML do
+   * OnionHEN / PS Patch System), que desde a v1.3.2 convive com o LPZ, o jogo entrega a cada 28-31 ms; com o piso em 28 ms ele
+   * passava, o quadro gerado nao cabia nas 2 atualizacoes (fila 1 troca/entrega) e a imagem tropecava (ghosting, "travado").
+   * Na v1.3.1 o piso segurou no maximo 34 ms por sessao; na v1.3.3, 27 a 174 s. Jogo travado em 30 entrega a ~33,3 ms
+   * (32,6 no minimo nos logs bons): 32,5 so pega o jogo destravado */
+  g_min_ticks = s.fn_usleep && access("/data/lpz/sem_piso", F_OK) ? (uint64_t)(32.5 * 1000.0 * g_tsc_mhz) : 0;   /* ligado pelo ov_update */
+  fprintf(f, "piso por quadro do jogo: %s (relogio %.1f MHz)\n", g_min_ticks ? "32,5 ms com a frame gen gerando" : "desligado (/data/lpz/sem_piso)", g_tsc_mhz);
   /* quadro extra: so com o 4o buffer (boot3 da Private). Conta corrente da tela em unidades de 1 atualizacao (16,67 ms) */
   s.gen_idx2 = -1;
   if (gst[9] == 2) {
@@ -1548,7 +1706,9 @@ int main(void) {
   }
   fprintf(f, "alocacao: stage=%d fmt=%d rc_alloc=%#x rc_map=%#x va=%#lx stg=%#lx\n", s.stage, s.fmt, s.rc_alloc, s.rc_map, s.va, s.stg);
   g_disp_fmt = s.fmt == 24 ? 50u : 56u;
-  g_hdr = s.fmt == 24; g_hdr_now = g_hdr; g_hdr_novec = g_hdr;   /* (0044) HDR comeca sem vetores */
+  g_hdr = s.fmt == 24; g_hdr_now = g_hdr; g_hdr_novec = g_hdr;
+  { int reg = -1; FILE *tr = fopen("/data/lpz/tela_reg", "r"); if (tr) { if (fscanf(tr, "%d", &reg) != 1) reg = -1; fclose(tr); }
+    FILE *th = fopen("/data/lpz/tela_hdr", "w"); if (th) { fprintf(th, "%d %d\n", g_hdr, reg); fclose(th); } }   /* (06/12) HDR visto + opcao do PS5 */   /* (06/12) o boot3 le na proxima abertura */   /* (0044) HDR comeca sem vetores */
   if (g_hdr && access("/data/lpz/hdr_avisado", F_OK)) {   /* (0013) uma vez por console */
     FILE *ha = fopen("/data/lpz/hdr_avisado", "w"); if (ha) fclose(ha);
     }   /* (0041) sem aviso de "experimental": o HDR e um modo normal (so Performance: o jogo nao da vetores em HDR, 0044) */
@@ -1604,8 +1764,8 @@ int main(void) {
     }
   } else if (ok && MODE == 2) {
 #ifdef AUTO
-    if (!g_vg_early) { char hm[256], ip[32]; g_web_pid = pid; web_open();
-      (void)ip; snprintf(hm, sizeof hm, "LPZ：60 FPS 补帧已开启（按住 %s 打开菜单）", COMBOS[g_set.c_menu].name);   /* (0042) */
+    g_web_pid = pid; web_open();
+    if (!g_vg_hold) { char hm[256]; snprintf(hm, sizeof hm, "LPZ：60 FPS 补帧已开启（按住 %s 打开菜单）", COMBOS[g_set.c_menu].name);   /* (0042) */
       notify_framegen(hm); }
 #else
     notify("LPZ：MihawkGen 已开启 30 秒");
@@ -1620,7 +1780,18 @@ int main(void) {
         uint32_t tr = 0; kernel_proc_copyout(pid, MH_STATE_ADDR + __builtin_offsetof(struct mh_state, disp_trip), &tr, 4);
         if (tr) { trip_told = 1; fprintf(f, "t=%d a tela do jogo mudou (buffers/HDR-SDR/reset): frame gen parada ate o jogo reabrir\n", t); fflush(f);
           notify("LPZ：画面模式变化，60 FPS 已暂停，重启游戏后恢复"); } }
-      if (g_web < 0 && t % 2 == 0) web_open();       /* (o launcher solta a porta ao disparar o injetor) */
+      /* (0051) issues #83/#90/#84: com o jogo suspenso (modo de repouso) o injetor fica QUIETO: sem a porta 7979 aberta, sem
+       * gravar no disco (o fsync de 5 em 5 s), conferindo o estado do jogo 1 vez por segundo em vez de 100. */
+      if (g_game_paused && g_gone_pid != pid) {
+        if (poll_power_detach())
+          return detach_mihawk(pid, f, detach_state, pad_rc, pad_orig, rate_rc, rate_orig);
+        if (g_web >= 0) { web_close(); fprintf(f, "t=%d repouso: porta 7979 fechada ate o jogo voltar\n", t); }
+        sleep(1); int st = game_state(pid);
+        if (poll_power_detach())
+          return detach_mihawk(pid, f, detach_state, pad_rc, pad_orig, rate_rc, rate_orig);
+        if (st == 2) g_gone_pid = pid; else if (st == 1) continue; else g_game_paused = 0;
+      }
+      if (g_web < 0 && t % 2 == 0 && !g_game_paused) web_open();       /* (o launcher solta a porta ao disparar o injetor) */
       for (int q = 0; q < 100; q++) {                /* controle: 100 leituras por segundo */
         if (g_web >= 0) web_poll(10); else usleep(10000);   /* espera atendendo a pagina */
         uint64_t now = lpz_monotonic_ms();
@@ -1640,7 +1811,7 @@ int main(void) {
         menu_present(pid, f, &s, (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
         if (s.stage == 5 && s.pipe_kind >= 1 && s.pipe_kind <= LP_NPIPES && (q & 1) == 0) gpu_time_sample(pid, &s);
       }
-      if (t % 5 == 4) { fflush(f); fsync(fileno(f)); }   /* (0023: fflush antes; as linhas ficavam no buffer do processo) (0010) no disco a cada 5 s: as ultimas linhas sobrevivem a um panic */
+      if (t % 5 == 4 && !g_game_paused) { fflush(f); fsync(fileno(f)); }   /* (0051) nada de disco com o jogo suspenso */   /* (0023: fflush antes; as linhas ficavam no buffer do processo) (0010) no disco a cada 5 s: as ultimas linhas sobrevivem a um panic */
       if (g_gone_pid == pid) { fprintf(f, "t=%d jogo fechando: parei de tocar na memoria dele, gerados=%lu\n", t, s.gen_frames); fclose(f); return 0; }
       { /* (0008) jogo parado/suspenso (modo de repouso): pausa tudo ate ele voltar a rodar */
         static int was_paused; static uint64_t calls0; static int t_calls = -1, still_logged;
@@ -1656,10 +1827,20 @@ int main(void) {
           fprintf(f, "t=%d o jogo pediu 30 Hz (menu/cutscene): segurado em 60 Hz (%u de %u pedidos, ultimo=%d)\n", t, s.game_rate_held, s.game_rate_calls, s.game_rate_last);
           last_held = s.game_rate_held; } }
       { static uint32_t last_fast; if (s.fast_n != last_fast && t % 10 == 0) {   /* (0019) */
-          fprintf(f, "t=%d piso de 28 ms: segurou o jogo %u ms no total (ele ia correr a 60 = velocidade 2x)\n", t, s.fast_n / 2);
+          fprintf(f, "t=%d piso de 32,5 ms: segurou o jogo %u ms no total (ele ia passar de 30 FPS)\n", t, s.fast_n / 2);
+          /* (0052) o jogo quer passar de 30 FPS o tempo todo: um patch de 60 FPS esta ligado. Avisa uma vez */
+          { static uint32_t base_fast; static int t_base = -1, told;
+            if (t_base < 0 || t - t_base >= 60) { base_fast = last_fast; t_base = t; }
+            if (!told && s.fast_n / 2 - base_fast / 2 >= 5000) { told = 1;
+              fprintf(f, "  o jogo quer passar de 30 FPS (patch de 60 FPS ligado?)%s\n", vi_on("60 FPS") ? ": VI-Patch com 60 FPS ligado" : "");
+              notify(vi_on("60 FPS") ? "LPZ：请关闭 VI-Patch 中的 60 FPS 选项，LPZ 已自动提供 60 FPS"
+                                     : "LPZ：检测到其他 60 FPS 补丁正在运行，请关闭以避免画面卡顿"); } }
           last_fast = s.fast_n; } }
       { static int32_t last_fix; if (s.rate_fix != last_fix) { fprintf(f, "t=%d o jogo voltou para 30 Hz: 60 Hz de novo (%d vezes)\n", t, s.rate_fix); last_fix = s.rate_fix; } }
       if (t % 5 == 2) enforce_needs(pid, f, s.calls);   /* outro patch mexeu em resolucao / motion blur? devolve */
+      if (g_rb_hold && t % 5 == 4 && s.stage == 5) {   /* (1440p) refazer falhou ou sem texturas validas: tenta de novo */
+        if (g_native && (!g_ext_addr[0] || !g_ext_addr[1])) { ext_scan(pid, f); CHECK_DETACH(); }
+        int r = lsfg_rebuild(pid, f, &s); CHECK_DETACH(); fprintf(f, "t=%d refazer de novo: ok=%d\n", t, r); }
       {   /* rasgo na tela: o jogo pode pedir troca sem vsync; a rotina no jogo troca por vsync (arquivo /data/lpz/sem_vsync desliga) */
         static uint32_t last_fm = 0xffffffffu, last_fv = 0xffffffffu;
         FILE *sv = fopen("/data/lpz/sem_vsync", "rb"); uint32_t fv = sv ? 0u : 1u, fm = 0; if (sv) fclose(sv);
@@ -1689,6 +1870,13 @@ int main(void) {
       }
       report_done:;
       RD(); ov_update(pid, &s);
+      if (s.stage == 5 && want_kind() != s.pipe_kind && !g_menu_open && !lp_out_ok(want_kind())) {   /* (1440p) modo sem pipe nessa saida */
+        static const int K2M0[] = {0, 1, 1, 1, 2, 4, 3, 5, 6, 7};
+        fprintf(f, "modo %u sem pipe para a saida %ux%u: fica o modo %u\n", want_kind(), g_out_w, g_out_h, s.pipe_kind);
+        g_set.modo = s.pipe_kind <= 9 ? K2M0[s.pipe_kind] : 7;
+        snprintf(g_msg, sizeof g_msg, "  %dp 不支持：%s", g_out_res, MODO_NAME[g_set.modo]); ui_push(pid);
+        notify(g_set.modo == 6 ? "LPZ：当前分辨率下的 Lossless 需要重新生成 lossless.pack" : "LPZ：该模式需要 4K 输出，请将输出分辨率设为 4K 并重启游戏");
+      }
       if (s.stage == 5 && want_kind() != s.pipe_kind && !g_menu_open) {   /* so depois de fechar o menu: nada de modos no caminho */
         guard_set(want_kind());   /* troca de modo pelo menu: desmonta e monta o outro */
         { char nm[256]; snprintf(nm, sizeof nm, "LPZ：正在切换至 %s，请稍候...", MODO_NAME[g_set.modo]); notify(nm); }   /* (0027) */
@@ -1758,7 +1946,8 @@ int main(void) {
         fprintf(f, "t=%d nova busca das texturas do jogo\n", t);
         int scanned = ext_scan(pid, f);
         CHECK_DETACH();
-        if (scanned && (g_ext_addr[0] != a0 || g_ext_addr[1] != a1 || g_ext_addr[2] != a2) && g_ext_w[0] <= 2580 && g_ext_h[0] <= 1452) {
+        if ((scanned && (g_ext_addr[0] != a0 || g_ext_addr[1] != a1 || g_ext_addr[2] != a2) && g_ext_w[0] <= 2580 && g_ext_h[0] <= 1452) ||
+            (g_native && (!g_ext_addr[0] || !g_ext_addr[1]))) {   /* (643f57c) descartada fora do mapa: o lsfg_rebuild pausa a frame gen */
           int r = lsfg_rebuild(pid, f, &s); CHECK_DETACH(); fprintf(f, "  texturas mudaram: tabelas e listas refeitas ok=%d\n", r);
         }
         RD();
@@ -1796,18 +1985,24 @@ int main(void) {
       if (s.stage == 5) trip_sample(&s);
       if (t % 30 == 0) trip_report(f, t, &s);
       { /* (0006) frequencia real da tela: a frame gen e feita para 60 Hz; em 120 Hz o ritmo quebra (issue #42) */
-        static uint64_t vb0; static int vt0 = -1, hz_logged, hz120_warned;
-        if (s.vbl_count && (vt0 < 0 || t - vt0 >= 5)) {
+        /* (0050) issues #82/#75: o "t" do laco NAO e segundo de relogio (um passo demora mais ou menos conforme o trabalho);
+         * dividir por ele dava 171/185/136 Hz seguidos de ~70 Hz em TV de 60 Hz (reports 4NLHQW, HX5UCD, 3B65EK) e o aviso de
+         * 120 Hz saia sozinho. Agora mede com o relogio real (CLOCK_MONOTONIC) e so avisa com 2 janelas seguidas entre 100 e
+         * 140 Hz (120 Hz de verdade da ~120 sempre; um salto do contador depois de um carregamento nao passa de uma janela) */
+        static uint64_t vb0, vms0; static int vt0 = -1, hz_logged, hz120_warned, hz_hi;
+        struct timespec vts; clock_gettime(CLOCK_MONOTONIC, &vts); uint64_t vms = (uint64_t)vts.tv_sec * 1000 + vts.tv_nsec / 1000000;
+        if (s.vbl_count && (vt0 < 0 || vms - vms0 >= 5000)) {
           if (vt0 >= 0 && s.vbl_count > vb0) {
-            double hz = (double)(s.vbl_count - vb0) / (t - vt0); g_diag.hz = (int)(hz + 0.5);   /* (0011) */
-            if (!hz_logged || (hz > 90) != (hz_logged > 90)) { fprintf(f, "t=%d tela: %.0f Hz\n", t, hz); hz_logged = (int)hz; }
-            if (hz > 90 && !hz120_warned) { hz120_warned = 1;
+            double hz = (double)(s.vbl_count - vb0) * 1000.0 / (double)(vms - vms0); g_diag.hz = (int)(hz + 0.5);   /* (0011) */
+            int hi = hz > 100 && hz < 140; hz_hi = hi ? hz_hi + 1 : 0;
+            if (!hz_logged || (hz > 100) != (hz_logged > 100)) { fprintf(f, "t=%d tela: %.0f Hz\n", t, hz); hz_logged = (int)hz; }
+            if (hz_hi >= 2 && !hz120_warned) { hz120_warned = 1;
               /* (0049) issue #75: o VI-Patch v1.9.1 vem com "120 Hz" ligado por padrao e poe a tela em 120 Hz mesmo com o
                * 120 Hz desligado nas configuracoes do PS5; o aviso antigo mandava mexer no PS5 e nao resolvia */
               if (vi_on("120 Hz")) { fprintf(f, "  (VI-Patch com 120 Hz ligado)\n"); notify("LPZ：检测到 VI-Patch 开启了 120 Hz，请在 VI-Patch 中关闭以获得流畅 60 FPS"); }
               else notify("LPZ：当前 PS5 输出为 120 Hz，请在主机视频设置中关闭 120 Hz 以获得流畅 60 FPS"); }
           }
-          vb0 = s.vbl_count; vt0 = t;
+          vb0 = s.vbl_count; vt0 = t; vms0 = vms;
         } }
       if (t % 30 == 5 && s.pipe_kind >= 1 && g_lp->scr_wave) {    /* registrador de scratch do jogo (guardado pela lista) */
         uint32_t tr = 0xdeadbeef; kernel_proc_copyout(pid, s.va + g_lp->off_mark + 0x100, &tr, 4);

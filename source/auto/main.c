@@ -16,16 +16,14 @@
 #include <unistd.h>
 #include <signal.h>
 #include <ps5/kernel.h>
+#include "../shared/lpz_notify.h"
 #include "../shared/shell_flags.h"
 #include "../shared/texture_cache.h"
 static struct lpz_shell_flags shell;
 typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[10]; char u2[0x3c]; } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
-int sceNotificationSend(int userId, bool isLogged, const char *payload);
 static void notify(const char *msg) {
-  char buf[768];
-  snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
-  sceNotificationSend(0xFE, true, buf);
+  lpz_notify(msg);
 }
 static pid_t find_game(void) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0}; size_t sz = 0; pid_t found = -1;
@@ -61,6 +59,17 @@ static int launch(const unsigned char *p, const unsigned char *end) {
   while (p < end) { size_t n = end - p > 65536 ? 65536 : (size_t)(end - p); ssize_t w = write(s, p, n); if (w <= 0) { rc = -4; break; } p += w; }
   close(s); return rc;
 }
+/* (0058) o carregador (9021) as vezes recusa na hora (visto no console: "frame gen disparada rc=-3" e o jogo ficou a 30):
+ * tenta de novo por ate `secs` segundos, enquanto `pid` (se > 0) continuar aberto */
+static int launch_retry(const unsigned char *p, const unsigned char *end, int secs, pid_t pid) {
+  int r = launch(p, end);
+  for (int i = 0; r && i < secs * 2 && (pid <= 0 || find_game() == pid) &&
+       (shell.opened != (1u << LPZ_FLAG_COUNT) - 1 || lpz_shell_working(lpz_shell_read(&shell))); i++) {
+    usleep(500000);
+    r = launch(p, end);
+  }
+  return r;
+}
 #include <errno.h>
 #ifndef P_WEXIT
 #define P_WEXIT 0x02000   /* sys/proc.h: saindo */
@@ -75,6 +84,15 @@ static int game_leaving(pid_t pid) {   /* (0007/0008) o jogo esta fechando ou ja
   if (sysctl(mib, 4, &u, &sz, NULL, 0)) return errno == ESRCH;
   if (sz < __builtin_offsetof(struct kinfo_proc, ki_stat) + 1) return 0;
   return (u.ki.ki_flag & P_WEXIT) || u.ki.ki_stat == SZOMB;
+}
+/* (0051) o jogo esta suspenso (modo de repouso): stat SSTOP ou P_STOPPED, como o game_state do injetor */
+static int game_suspended(pid_t pid) {
+  if (pid <= 0) return 0;
+  static union { struct kinfo_proc ki; char raw[4096]; } u; size_t sz = sizeof u;
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+  if (sysctl(mib, 4, &u, &sz, NULL, 0)) return 0;
+  if (sz < __builtin_offsetof(struct kinfo_proc, ki_stat) + 1) return 0;
+  return u.ki.ki_stat == 4 /* SSTOP */ || (u.ki.ki_flag & (0x20000 | 0x40000 | 0x80000)) /* P_STOPPED */;
 }
 /* estado da rotina do 3o buffer (boot3): 2 = pronto, 3 = jogo em HDR (nada acrescentado; frame gen nao roda em HDR ainda) */
 static uint32_t third_buffer_state(pid_t pid) {
@@ -121,6 +139,7 @@ static void upgrade_clean(void) {
     "/data/lpz/capturar", "/data/lpz/diag_texturas", "/data/lpz/ib_em_teste", "/data/lpz/modo_em_teste", "/data/lpz/update.txt"};
   int n = 0; for (size_t i = 0; i < sizeof junk / sizeof junk[0]; i++) if (!remove(junk[i])) n++;
   if (!access("/data/lpz/config.txt", F_OK)) {
+    g_has_lsfg = access("/data/lpz/lossless.pack", R_OK) == 0;   /* (0067) sem isso o Lossless + Guard virava MihawkGen a cada versao nova */
     settings_load();                                   /* (ja corrige: resolucao ate 60%, modo sem Guard -> padrao) */
     g_ib = 0; g_vg_stage = 2; g_hdr_guard = 1; g_set.fluxo = 0;
     g_modo_saved = g_set.modo; g_fluxo_saved = 0; settings_save();
@@ -137,7 +156,11 @@ static long boot_time(void) {
   return sysctl(mib, 2, &tv, &sz, NULL, 0) ? 0 : (long)tv.tv_sec;
 }
 static void heartbeat(void) {   /* no maximo a cada 5 s: um arquivo de ~40 bytes */
-  static long last; long now = (long)time(NULL); if (last && now - last < 5) return; last = now;
+  static long last; long now = (long)time(NULL); if (last && now - last < 5) return;
+  /* (0051) issues #83/#90/#96: com o console entrando em repouso (com ou sem jogo aberto) nada de gravar no disco */
+  if (shell.opened == (1u << LPZ_FLAG_COUNT) - 1 && !lpz_shell_working(lpz_shell_read(&shell))) return;
+  { pid_t g = find_game(); if (g > 0 && game_suspended(g)) return; }
+  last = now;
   FILE *pf = fopen("/data/lpz/auto.pid", "w"); if (pf) { fprintf(pf, "%d %ld %ld\n", getpid(), boot_time(), now); fclose(pf); }
 }
 /* (0042) o boot3 ja avisou o motivo (outro mod, VI-Patch): o launcher nao repete um aviso generico */
@@ -194,7 +217,7 @@ static void watch_game(pid_t pid, int compatible, int cycle) {
         g_web_want = 0;
         web_close();
         last_launch = now;
-        int rc = launch(elf_mihawk, elf_mihawk_end);
+        int rc = launch_retry(elf_mihawk, elf_mihawk_end, 5, pid);
         char line[160];
         snprintf(line, sizeof line, launched ? "ciclo %d: foco voltou, relancando mihawk rc=%d"
                                              : "ciclo %d: frame gen disparada rc=%d", cycle, rc);
@@ -262,6 +285,7 @@ int main(void) {
 #endif
   logf2("passo 7: entrando no ciclo do jogo");
   remove("/data/lpz/boot3_quieto");   /* (0035) a 1a espera avisa ("ready"); as seguintes nao */
+  pid_t last_pid = -1;   /* (0058) o jogo do ciclo anterior */
   for (int ciclo = 1; ; ciclo++) {
     await_working();
     char line[200];
@@ -270,18 +294,26 @@ int main(void) {
       rename("/data/lpz/LPZ_LOG.txt", "/data/lpz/LPZ_LOG_prev.txt"); g_log = fopen("/data/lpz/LPZ_LOG.txt", "a");   /* (0040) "a": o boot3 e a frame gen escrevem no mesmo arquivo; com "w" o launcher gravava por cima deles */
       if (g_log) setvbuf(g_log, NULL, _IONBF, 0); logf2("log anterior passou de 2 MB: agora em LPZ_LOG_prev.txt"); }
     /* 1. sem jogo: dispara o boot3 (ele espera o jogo para sempre) */
-    while (find_game() > 0) idle(2);              /* (se ligou com o jogo aberto, espera ele fechar) */
-    if (ciclo > 1) {   /* (0035) o jogo acabou de fechar: o sistema ainda esta desmontando ele. Nada de payload novo nem
-                        * notificacao nesse meio: so depois de 10 s seguidos sem o jogo o boot3 volta a esperar, calado */
-      for (int quiet = 0; quiet < 10; ) { quiet = find_game() > 0 ? 0 : quiet + 1; idle(1); }
+    if (ciclo == 1) while (find_game() > 0) idle(2);   /* (se ligou com o jogo aberto, espera ele fechar) */
+    else {   /* (0035) o jogo acabou de fechar: o sistema ainda esta desmontando ele. Nada de payload novo nem notificacao
+              * nesse meio. (0058) 3 s seguidos sem o jogo bastam (eram 10: quem reabria rapido ficava sem LPZ, o boot3 ja
+              * achava o jogo aberto); e se o jogo reabrir nesse meio (outro pid), o boot3 vai na hora pegar a abertura */
+      /* (0059) no console: reabrindo em ~2 s o boot3 ainda chegava tarde (heap do jogo ja criado). Agora: o processo velho
+       * sumiu da lista -> meio segundo -> boot3 ja esperando (ele vigia a cada 1 ms) */
+      /* (0061) crash ao fechar o jogo no console com a 0059 (causa nao provada: o log nao chegou ao disco). Volta a esperar
+       * o sistema desmontar o jogo (5 s seguidos sem ele), olhando a cada 0,1 s: se o jogo reabrir nesse meio, o boot3 vai
+       * na hora (ai ja nao ha desmontagem em curso) */
+      for (int quiet = 0; quiet < 50; ) { pid_t g = find_game(); if (g > 0 && g != last_pid && !game_leaving(g)) break;
+        quiet = g > 0 ? 0 : quiet + 1; usleep(100000); }
     }
     { FILE *q = fopen("/data/lpz/boot3_quieto", "w"); if (q) fclose(q); }   /* (0042) boot3 sempre calado no "pronto": o aviso e o do launcher */
     remove("/data/lpz/boot3_avisou");                                       /* (0042) marca de falha ja avisada: vale so para este ciclo */
-    int r = launch(elf_boot3, elf_boot3_end);
+    int r = launch_retry(elf_boot3, elf_boot3_end, 10, -1);   /* (0058) */
     snprintf(line, sizeof line, "ciclo %d: boot3 disparado rc=%d", ciclo, r); logf2(line);
-    if (r) { idle(10); continue; }
+    if (r) { if (find_game() > 0) last_pid = find_game(); idle(10); continue; }
     /* 2. espera o jogo abrir e o 3o buffer ser registrado */
     pid_t pid = -1;
+    last_pid = -1;
     /* (correcao 0003) o boot3 desiste depois de 10 min sem o jogo (ele vigia a cada 1 ms); sem ele ninguem prepara o jogo:
      * dispara de novo, logo depois de ele sair (601 s), ate o jogo abrir */
     { time_t t0 = time(NULL);
@@ -323,16 +355,18 @@ int main(void) {
       if (!boot3_warned()) notify("LPZ：60 FPS 补帧未能启动，游戏将以 30 FPS 运行，请重启游戏重试");
     } else if (ok) {
       idle(8);                                     /* deixa a abertura assentar */
-      g_web_want = 0;
-      web_close();
+      if (find_game() == pid) {
+        g_web_want = 0;
+        web_close();
+      }
     } else {
       if (find_game() == pid && !game_leaving(pid) && !boot3_warned()) notify("LPZ：60 FPS 补帧未能启动，游戏将以 30 FPS 运行，请重启游戏重试");
     }
     /* 3. espera o jogo fechar */
     watch_game(pid, ok && !hdr, ciclo);
+    last_pid = pid;
     snprintf(line, sizeof line, "ciclo %d: jogo fechou", ciclo); logf2(line);
-    g_web_want = 1;
-    idle(2);
+    g_web_want = 1;   /* (0059) sem a espera de 2 s aqui: o boot3 tem que estar esperando antes de o jogo reabrir */
   }
   return 0;
 }

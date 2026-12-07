@@ -97,8 +97,9 @@ def collect_chars():
             if ss:
                 chars_42 |= non_ascii([ss[0]])
 
-    # 38 (F_VALUE): values from MD_VALUE, MODO_NAME, SHARP_NAME, BLUR_NAME, COMBOS
-    chars_38 = set()
+    # 38 (F_VALUE): values from MD_VALUE (including helper strings inside menu_view),
+    # plus MODO_NAME, SHARP_NAME, BLUR_NAME, COMBOS
+    chars_38 = non_ascii(c_strings(mv))
     for line in mv.splitlines():
         if "MD_VALUE" in line:
             chars_38 |= non_ascii(c_strings(line))

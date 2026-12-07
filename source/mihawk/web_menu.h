@@ -131,5 +131,8 @@ static void web_serve(int s) {
 static void web_poll(int ms) {
   if (g_web < 0) return;
   fd_set r; FD_ZERO(&r); FD_SET(g_web, &r); struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
-  if (select(g_web + 1, &r, NULL, NULL, &tv) > 0) { int c = accept(g_web, NULL, NULL); if (c >= 0) web_serve(c); }
+  int n = select(g_web + 1, &r, NULL, NULL, &tv);
+  if (n > 0) { int c = accept(g_web, NULL, NULL); if (c >= 0) { web_serve(c); return; } }
+  /* (0043) depois do repouso a porta fica sempre "pronta" e o accept falha: fecha (quem chama reabre) e espera */
+  if (n != 0) { web_close(); usleep(ms * 1000); }
 }

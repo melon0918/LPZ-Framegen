@@ -20,6 +20,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <ps5/kernel.h>
+#include "../shared/lpz_notify.h"
+#include "../shared/tv_res.h"   /* (06/12) Output resolution: Auto (resolucao da TV pelo log do sistema) */
 #ifdef FOUR_BUF
 #include "cave4.h"   /* versao Private: 3o e 4o buffer (quadro extra quando o jogo atrasa) */
 #else
@@ -30,13 +32,10 @@ static uint64_t g_cave_va;
 #endif
 typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[10]; char u2[0x3c]; } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
-int sceNotificationSend(int userId, bool isLogged, const char *payload);
 /* (0042) aviso de falha com motivo: marca para o launcher nao repetir um aviso generico */
 static void notify_fail(const char *msg);
 static void notify(const char *msg) {
-  char buf[768];
-  snprintf(buf, sizeof buf, "{\"rawData\":{\"viewTemplateType\":\"InteractiveToastTemplateB\",\"channelType\":\"Downloads\",\"useCaseId\":\"IDC\",\"toastOverwriteType\":\"No\",\"isImmediate\":true,\"priority\":100,\"viewData\":{\"message\":{\"body\":\"%s\"}},\"platformViews\":{}},\"createdDateTime\":\"2026-01-01T00:00:00.000Z\",\"expirationDuration\":0,\"queueType\":\"NotificationQueue\",\"viewTemplateType\":\"InteractiveToastTemplateB\",\"localNotificationId\":\"lpzfg\"}", msg);
-  sceNotificationSend(0xFE, true, buf);
+  lpz_notify(msg);
 }
 #define BASE            0x400000UL
 #define HEAP_IMM        (BASE + 0x3e0fb70)   /* b8 50350000 (Pro) bb 802d0000 (base) */
@@ -102,6 +101,189 @@ static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
   kernel_mprotect(pid, pg, n, old);
   return rc;
 }
+static const uint32_t POOL_RVAS[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
+                                       0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
+static const uint64_t POOL_STOCK = 0x185c00000ULL;
+/* ---- 1440p NATIVO (porte do fork do thegl0w, commits bac1bdd, 64df9e6, ee4afc5, 928b7ba). DESLIGADO por padrao:
+ * "saida=1440" no config liga; "nativo=0" deixa so a swapchain 1440p (tela 4K). Tudo com o jogo congelado, logo depois do
+ * gancho do 3o buffer, antes do ApplySettings. Cada byte e conferido antes; escrita que falhar e desfeita.
+ *  - saida: as 3 leituras de largura/altura do CSettingsManager::ApplySettings viram imediatos 2560x1440 (sites publicados
+ *    pelo HSgod, output_res; os bytes sao do thegl0w). Callback de tamanho de render: so sem nativo ("saida_cb").
+ *  - nativo: a constante 0x9aaacc0 = {3840,2160,60,1} da tabela de modos de video (0xe3bd480) e as entradas ja preenchidas
+ *    a partir dela (SDR 0xe3bd4ac, HDR 0xe3bd504) viram 2560x1440: o jogo inteiro ve uma tela 1440p (como numa TV 1080p).
+ *    Console (thegl0w, exp1440-f): escala 1.0 rodou 271 s estavel; sem a tabela caia em 6-7 s.
+ *  - viewports/HUD ("ui_1440=0" deixa como vem; true-1440p v0.3.0 do thegl0w, patches 4 e 5): os 12 vmovsd do par de
+ *    tamanho de tela 0xe7bbaa4 passam a ler a constante (so o rel32: tela de carregamento pequena); a UI feita em 4K:
+ *    GetWidth/GetHeight da tela de UI = 3840/2160, o layout das raizes em 3840x2160, e a medida das raizes le o 2/3 do
+ *    proprio jogo (0x9c7b9ec) no lugar de 1.0.
+ * Convivencia com o VI-Patch: das opcoes dele, so as de resolucao (1080p, 720p) mexem num byte nosso daqui (o TAA2U da
+ * escala); com uma delas ligada o 1440p inteiro fica de fora (log). */
+static int g_saida, g_nativo;   /* 1440 ou 1080 / 1 quando aplicados */
+static int read_cfg(const char *key, int def) {
+  int v = def; size_t n = strlen(key); FILE *c = fopen("/data/lpz/config.txt", "r");
+  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, key, n) && l[n] == '=') v = atoi(l + n + 1); fclose(c); }
+  return v;
+}
+/* (06/12) HDR na abertura do jogo. A opcao "HDR" do PS5 (Tela e video > Saida de video) e a chave 0x0a150000 do registro
+ * do sistema: 1 = desligado, 0 = automatico (achada no console comparando o registro inteiro com o HDR ligado e desligado;
+ * so ela mudou). Desligado = SDR com certeza. Automatico = HDR se a TV aceitar: vale o que a ultima sessao viu
+ * (/data/lpz/tela_hdr, "hdr chave", gravado pelo mihawk) se ela teve a mesma chave; senao conta como HDR.
+ * O registro e lido pela libSceRegMgr (-lSceRegMgr no build; carregar na hora com dlsym pelo nome nao achou a funcao). */
+int sceRegMgrGetInt(uint32_t key, int *val);
+static int read_reg_hdr(void) {   /* valor da chave (0/1/...) ou -1 se nao leu */
+  int v = -1; return sceRegMgrGetInt(0x0a150000u, &v) == 0 ? v : -1;
+}
+static int read_tela_hdr(void) {   /* 1 = HDR, 0 = SDR, -1 = nao sabe */
+  int reg = read_reg_hdr(), h = -1, r = -2;
+  FILE *c = fopen("/data/lpz/tela_hdr", "r"); if (c) { if (fscanf(c, "%d %d", &h, &r) < 1) h = -1; fclose(c); }
+  FILE *w = fopen("/data/lpz/tela_reg", "w"); if (w) { fprintf(w, "%d\n", reg); fclose(w); }   /* o mihawk junta ao tela_hdr */
+  int v = reg == 1 ? 0 : reg >= 0 ? (r == reg && h >= 0 ? h : 1) : h;
+  fprintf(g_log, "HDR na abertura: opcao do PS5 %s (chave %d), ultima sessao %s -> %s\n", reg == 1 ? "desligado" : reg >= 0 ? "automatico" : "nao lida",
+          reg, h == 1 ? "HDR" : h == 0 ? "SDR" : "?", v == 1 ? "HDR" : v == 0 ? "SDR" : "nao sabe");
+  return v;
+}
+static int modetab_check(pid_t pid, int filled[2]) {   /* 0 = original (pode aplicar), <0 = bytes desconhecidos: nao mexe */
+  static const uint8_t K4[16] = {0x00, 0x0f, 0, 0, 0x70, 0x08, 0, 0, 0x3c, 0, 0, 0, 0x01, 0, 0, 0};   /* {3840,2160,60,1} */
+  static const uint32_t ENT[2] = {0xe3bd4acu, 0xe3bd504u};
+  uint8_t k[16]; uint32_t t[4];
+  if (kernel_proc_copyout(pid, BASE + 0x9aaacc0, k, 16) || memcmp(k, K4, 16)) return -1;
+  for (int i = 0; i < 2; i++) {   /* cada entrada: toda zero (inicializador ainda nao rodou) ou exatamente a do 4K */
+    if (kernel_proc_copyout(pid, BASE + ENT[i], t, 16)) return -2;
+    filled[i] = !memcmp(t, K4, 16);
+    if (!filled[i] && (t[0] | t[1] | t[2] | t[3])) return -3;
+  }
+  return 0;
+}
+static int modetab_write(pid_t pid, const int filled[2], uint32_t w, uint32_t h) {
+  static const uint32_t SITE[3] = {0x9aaacc0u, 0xe3bd4acu, 0xe3bd504u};
+  for (int i = 0; i < 3; i++) {
+    if (i && !filled[i - 1]) continue;
+    uint32_t wh[2] = {w, h}, chk[2];
+    if (write_code(pid, BASE + SITE[i], wh, 8) || kernel_proc_copyout(pid, BASE + SITE[i], chk, 8) || chk[0] != w || chk[1] != h) {
+      static const uint32_t K4WH[2] = {3840, 2160};   /* desfaz: tabela pela metade e o 1080p de reserva do teste d */
+      for (int j = 0; j <= i; j++) if (!j || filled[j - 1]) write_code(pid, BASE + SITE[j], K4WH, 8);
+      return -1 - i;
+    }
+  }
+  return 0;
+}
+static const struct { uint32_t rva; uint8_t op[4]; uint32_t old, neu; } VP[12] = {
+  {0x44a3343u, {0xc5,0xfb,0x10,0x05}, 0x0a318759u, 0x05607975u}, {0x44a3552u, {0xc5,0xfb,0x10,0x05}, 0x0a31854au, 0x05607766u},
+  {0x44a3768u, {0xc5,0xfb,0x10,0x05}, 0x0a318334u, 0x05607550u}, {0x44a397eu, {0xc5,0xfb,0x10,0x05}, 0x0a31811eu, 0x0560733au},
+  {0x44a3b94u, {0xc5,0xfb,0x10,0x05}, 0x0a317f08u, 0x05607124u}, {0x44a3daau, {0xc5,0xfb,0x10,0x05}, 0x0a317cf2u, 0x05606f0eu},
+  {0x853ec26u, {0xc5,0xfb,0x10,0x0d}, 0x0627ce76u, 0x0156c092u}, {0x853ee73u, {0xc5,0xfb,0x10,0x0d}, 0x0627cc29u, 0x0156be45u},
+  {0x853f0c0u, {0xc5,0xfb,0x10,0x0d}, 0x0627c9dcu, 0x0156bbf8u}, {0x853f30du, {0xc5,0xfb,0x10,0x0d}, 0x0627c78fu, 0x0156b9abu},
+  {0x853f55au, {0xc5,0xfb,0x10,0x0d}, 0x0627c542u, 0x0156b75eu}, {0x853f7a7u, {0xc5,0xfb,0x10,0x0d}, 0x0627c2f5u, 0x0156b511u},
+};
+/* os pontos da UI (5a getters, 5b layout das raizes, 5c rel32 da escala) */
+static const struct fix_ui { uint32_t rva; uint8_t len, old[9], neu[9]; } UI5[7] = {
+  {0x1963f30u, 6, {0x8b, 0x05, 0x2a, 0xa3, 0x3e, 0x0b}, {0xb8, 0x00, 0x0f, 0x00, 0x00, 0xc3}},               /* mov eax,3840; ret */
+  {0x1963f40u, 6, {0x8b, 0x05, 0x1e, 0xa3, 0x3e, 0x0b}, {0xb8, 0x70, 0x08, 0x00, 0x00, 0xc3}},               /* mov eax,2160; ret */
+  {0x1c8ac97u, 7, {0x44, 0x8b, 0x2d, 0xc2, 0x35, 0x0c, 0x0b}, {0x41, 0xbd, 0x00, 0x0f, 0x00, 0x00, 0x90}},   /* mov r13d,3840 */
+  {0x1c8acb2u, 6, {0x8b, 0x05, 0xac, 0x35, 0x0c, 0x0b},       {0xb8, 0x70, 0x08, 0x00, 0x00, 0x90}},         /* mov eax,2160 */
+  {0x1c8b12au, 7, {0x44, 0x8b, 0x25, 0x2f, 0x31, 0x0c, 0x0b}, {0x41, 0xbc, 0x00, 0x0f, 0x00, 0x00, 0x90}},   /* mov r12d,3840 */
+  {0x1c8b145u, 6, {0x8b, 0x05, 0x19, 0x31, 0x0c, 0x0b},       {0xb8, 0x70, 0x08, 0x00, 0x00, 0x90}},         /* mov eax,2160 */
+  {0x1c8a400u, 9, {0xc4, 0xe2, 0x79, 0x18, 0x05, 0xd3, 0xfe, 0xfe, 0x07}, {0xc4, 0xe2, 0x79, 0x18, 0x05, 0xe3, 0x15, 0xff, 0x07}},   /* vbroadcastss [1.0] -> [2/3] (1080p: ui_write troca o rel32) */
+};
+/* (1080p) a mesma escala do HUD para uma saida 1920x1080: 0.5 = 1920/3840, a constante 0.5f do proprio jogo em 0x9aaa210
+ * (conferida no eboot: 00 00 00 3f); rel32 do vbroadcastss (fim 0x1c8a409) = 0x07e1fe07 */
+static const uint8_t UI_HALF[9] = {0xc4, 0xe2, 0x79, 0x18, 0x05, 0x07, 0xfe, 0xe1, 0x07};
+static int g_ui_out;   /* 1440 ou 1080: qual escala o ui_write escreve */
+static const uint8_t *ui_neu(int j) { return j == 6 && g_ui_out == 1080 ? UI_HALF : UI5[j].neu; }
+static int ui_check(pid_t pid) {   /* 0 = tudo original */
+  uint8_t cur[9]; uint32_t rel, k23 = 0, kh = 0;
+  for (int i = 0; i < 12; i++)
+    if (kernel_proc_copyout(pid, BASE + VP[i].rva, cur, 8) || memcmp(cur, VP[i].op, 4) || (memcpy(&rel, cur + 4, 4), rel != VP[i].old)) return -1 - i;
+  for (int i = 0; i < 7; i++)
+    if (kernel_proc_copyout(pid, BASE + UI5[i].rva, cur, UI5[i].len) || memcmp(cur, UI5[i].old, UI5[i].len)) return -20 - i;
+  if (kernel_proc_copyout(pid, BASE + 0x9c7b9ecu, &k23, 4) || k23 != 0x3f2aaaabu) return -30;   /* o 2/3 do jogo */
+  if (g_ui_out == 1080 && (kernel_proc_copyout(pid, BASE + 0x9aaa210u, &kh, 4) || kh != 0x3f000000u)) return -31;   /* o 0.5 do jogo */
+  return 0;
+}
+static int ui_write(pid_t pid) {
+  int i, j, rc = 0; uint8_t chk[9];
+  for (i = 0; i < 12 && !rc; i++)
+    if (write_code(pid, BASE + VP[i].rva + 4, &VP[i].neu, 4) || kernel_proc_copyout(pid, BASE + VP[i].rva + 4, chk, 4) || memcmp(chk, &VP[i].neu, 4)) rc = -1 - i;
+  for (j = 0; j < 7 && !rc; j++)
+    if (write_code(pid, BASE + UI5[j].rva, ui_neu(j), UI5[j].len) || kernel_proc_copyout(pid, BASE + UI5[j].rva, chk, UI5[j].len) || memcmp(chk, ui_neu(j), UI5[j].len)) rc = -20 - j;
+  if (rc) {   /* devolve tudo o que foi tentado (o que falhou incluido) */
+    for (int q = 0; q < i; q++) write_code(pid, BASE + VP[q].rva + 4, &VP[q].old, 4);
+    for (int q = 0; q < j; q++) write_code(pid, BASE + UI5[q].rva, UI5[q].old, UI5[q].len);
+  }
+  return rc;
+}
+/* (1080p) out = 1440 ou 1080. O 1080p e sempre nativo (tabela de modos + HUD): sem ela a cena seguiria o tamanho do 4K
+ * (2304x1296), maior que a saida, e a frame gen recusaria. Retorna out = aplicado, 0 = ficou 4K */
+static int apply_saida(pid_t pid, int out) {   /* congelado, antes da swapchain existir */
+  static const uint32_t OUT_RVA[3] = {0x3f73db4u, 0x3f73dc9u, 0x3f73dd7u};   /* mov eax,[rbx+0xe10] / mov eax,[rbx+0xe14] / mov ecx,[rbx+0xe14] */
+  static const uint8_t OUT_ORIG[3][6] = {{0x8b, 0x83, 0x10, 0x0e, 0, 0}, {0x8b, 0x83, 0x14, 0x0e, 0, 0}, {0x8b, 0x8b, 0x14, 0x0e, 0, 0}};
+  static const uint8_t S1[6] = {0x8b, 0x88, 0x08, 0x06, 0, 0}, S2[6] = {0x8b, 0x90, 0x0c, 0x06, 0, 0};   /* callback de tamanho de render */
+  static const uint8_t C1[7] = {0x0f, 0x45, 0x88, 0xf0, 0x05, 0, 0}, C2[7] = {0x0f, 0x45, 0x90, 0xf4, 0x05, 0, 0};
+  static const uint8_t NOP7[7] = {0x0f, 0x1f, 0x80, 0, 0, 0, 0};
+  const uint32_t w = out == 1080 ? 1920 : 2560, h = out == 1080 ? 1080 : 1440;
+  int nat = out == 1080 || read_cfg("nativo", 1) != 0, filled[2] = {0, 0}, ui = read_cfg("ui_1440", 1) != 0;
+  int hdr = read_tela_hdr();   /* (06/12) le o registro do PS5 na hora: ja na 1a abertura */
+  /* (06/12) vale tambem com o PS5 mandando 1080p para a tela: medido no console (saida de video em 1080p, HDR), o jogo
+   * desenha os buffers de tela em 4K do mesmo jeito (32 MB por quadro) e o PS5 reduz. Em HDR nao ha saida menor que o 4K */
+  if (out == 1080 && hdr == 1) {   /* (06/12) 1080p em HDR: a tela final do jogo e 4K de qualquer jeito (como no 1440p) e o 1080p
+                                    * so roda com a tabela de modos, que em HDR deixa o menu e o HUD pequenos: fica o 4K */
+    fprintf(g_log, "1080p: HDR (tela final 4K): fica a saida 4K\n"); return 0; }
+  if (out == 1440 && nat && hdr == 1) {
+    /* (06/12) HDR: o jogo desenha a tela final em 4K mesmo com a tabela de modos nativa (lido no console: os 32 MB dos buffers
+     * de tela mudam a cada quadro), entao a TV recebe 4K de qualquer jeito. Com a tabela, o menu do jogo e o HUD saiam no canto
+     * (desenhados em 2560x1440 dentro do 4K). Em HDR fica a saida 1440p sem a tabela (a que abre). /data/lpz/tela_hdr e
+     * gravado pelo mihawk a cada sessao (formato de tela do jogo); trocar SDR/HDR no PS5 vale a partir da sessao seguinte */
+    nat = 0; fprintf(g_log, "1440p nativo: HDR (tela final 4K): fica a saida 1440p sem a tabela de modos\n");
+  }
+  g_ui_out = out;
+  if (vi_on("1080p") || vi_on("720p")) {   /* mexem no TAA2U (a escala da cena): o 1440p/1080p nao convive com eles */
+    fprintf(g_log, "%dp: VI-Patch com %s ligado (mexe na mesma escala): nao aplicado, saida 4K\n", out, vi_on("1080p") ? "1080p" : "720p"); return 0; }
+  for (int i = 0; i < 3; i++) {
+    uint8_t c6[6]; if (kernel_proc_copyout(pid, BASE + OUT_RVA[i], c6, 6) || memcmp(c6, OUT_ORIG[i], 6)) { fprintf(g_log, "saida %dp: local %d diferente, saida 4K\n", out, i); return 0; }
+  }
+  if (nat) { int rc = modetab_check(pid, filled);
+    if (rc && out == 1080) { fprintf(g_log, "1080p: tabela de modos de video diferente (rc=%d), saida 4K\n", rc); return 0; }
+    if (rc) { fprintf(g_log, "1440p nativo: tabela de modos de video diferente (rc=%d), fica a saida 1440p sem ela\n", rc); nat = 0; } }
+  if (nat && ui) { int rc = ui_check(pid);
+    if (rc) { fprintf(g_log, "%dp nativo: viewports/HUD com bytes diferentes (rc=%d): ficam como vem\n", out, rc); ui = 0; } }
+  int cb = read_cfg("saida_cb", nat ? 0 : 1) != 0;   /* nativo (como no teste f): o callback fica como vem */
+  if (cb) {
+    uint8_t a[6], b[6], c[7], d[7];
+    if (kernel_proc_copyout(pid, BASE + 0x64fe33f, a, 6) || kernel_proc_copyout(pid, BASE + 0x64fe352, b, 6) ||
+        kernel_proc_copyout(pid, BASE + 0x64fe368, c, 7) || kernel_proc_copyout(pid, BASE + 0x64fe375, d, 7) ||
+        memcmp(a, S1, 6) || memcmp(b, S2, 6) || memcmp(c, C1, 7) || memcmp(d, C2, 7)) { fprintf(g_log, "saida %dp: callback diferente, fica como vem\n", out); cb = 0; }
+  }
+  for (int i = 0; i < 3; i++) {
+    uint32_t v = i == 0 ? w : h; uint8_t p[6] = {(uint8_t)(i == 2 ? 0xb9 : 0xb8), 0, 0, 0, 0, 0x90}; memcpy(p + 1, &v, 4);
+    if (write_code(pid, BASE + OUT_RVA[i], p, 6)) {   /* escrita pela metade deixaria largura e altura trocadas: desfaz */
+      for (int j = 0; j < i; j++) write_code(pid, BASE + OUT_RVA[j], OUT_ORIG[j], 6);
+      fprintf(g_log, "saida %dp: escrita %d falhou, saida 4K\n", out, i); return 0;
+    }
+  }
+  if (nat) {   /* depois dos pontos da saida (tabela que falhar deixa o teste c: saida 1440p, tela 4K) */
+    int rc = modetab_write(pid, filled, w, h);
+    if (rc && out == 1080) {   /* 1080p sem a tabela nao roda (a cena ficaria maior que a saida): volta a saida para 4K */
+      for (int j = 0; j < 3; j++) write_code(pid, BASE + OUT_RVA[j], OUT_ORIG[j], 6);
+      fprintf(g_log, "1080p: escrita da tabela falhou (rc=%d), desfeita: saida 4K\n", rc); return 0; }
+    if (rc) { fprintf(g_log, "1440p nativo: escrita da tabela falhou (rc=%d), desfeita: saida 1440p sem ela\n", rc); nat = 0; }
+    else fprintf(g_log, "%dp nativo: tabela de modos de video %ux%u (constante; ja preenchidas: SDR %s, HDR %s)\n",
+                 out, w, h, filled[0] ? "sim" : "nao", filled[1] ? "sim" : "nao");
+    g_nativo = nat;
+    if (nat && ui) {   /* os viewports apontam para a constante: so depois de ela dizer 2560x1440 */
+      int r2 = ui_write(pid);
+      if (r2) fprintf(g_log, "%dp nativo: escrita viewports/HUD falhou (rc=%d), desfeita\n", out, r2);
+      else fprintf(g_log, "%dp nativo: 12 viewports de tela -> %ux%u, HUD/menus em 3840x2160 na escala %s\n", out, w, h, out == 1080 ? "1/2" : "2/3");
+    } else if (nat) fprintf(g_log, "%dp nativo: viewports/HUD como vem (ui_1440=0 ou bytes diferentes)\n", out);
+  }
+  if (cb) {   /* mov ecx,[rax+0x608] / mov edx,[rax+0x60c] -> mov ecx,w / mov edx,h; os 2 cmovne de "tamanho forcado" -> nop */
+    uint8_t pa[6] = {0xb9, 0, 0, 0, 0, 0x90}, pb[6] = {0xba, 0, 0, 0, 0, 0x90}; memcpy(pa + 1, &w, 4); memcpy(pb + 1, &h, 4);
+    int rc = write_code(pid, BASE + 0x64fe33f, pa, 6) | write_code(pid, BASE + 0x64fe352, pb, 6) |
+             write_code(pid, BASE + 0x64fe368, NOP7, 7) | write_code(pid, BASE + 0x64fe375, NOP7, 7);
+    fprintf(g_log, "saida %dp: callback de tamanho rc=%d\n", out, rc);
+  }
+  fprintf(g_log, "saida %dp: swapchain %ux%u, callback %s, %s\n", out, w, h, cb ? "do tamanho da saida" : "como vem", g_nativo ? "nativo" : "tela 4K");
+  return out;
+}
 /* com o processo congelado: 1 = aplicado, 0 = ainda nao carregado (tentar de novo), <0 = desistir */
 static int try_patch(pid_t pid) {
   uint8_t cur[10]; uint64_t created = 0;
@@ -115,8 +297,6 @@ static int try_patch(pid_t pid) {
   if (created) { fprintf(g_log, "tarde demais: heap ja criado (%lu paginas)\n", created); return -2; }
   /* memoria para a frame gen: tirada do POOL PRINCIPAL do jogo (streaming, 6236 MB), como o
    * unlocker faz no base_highres; o heap de render fica no tamanho original (resolucao maior). */
-  static const uint32_t POOL_RVAS[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
-                                         0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
   { uint8_t rec[0x80]; int used = 0;   /* (v1.2.1) o registro do 3o buffer tem que estar livre: outro patch do jogo usando a area? nao mexe em nada */
     if (kernel_proc_copyout(pid, CAVE_STATE, rec, sizeof rec)) return 0;
     for (size_t i = 0; i < sizeof rec; i++) used |= rec[i];
@@ -133,7 +313,7 @@ static int try_patch(pid_t pid) {
       notify_fail("LPZ：60 FPS 补帧未能启动，请重启游戏重试"); return -9; }
     g_cave_va = ehb + EH_CAVE3_OFF; }
   _Static_assert(sizeof CAVE_CODE <= EH_CAVE3_MAX, "rotina do 3o buffer grande demais");
-  const uint64_t POOL_STOCK = 0x185c00000ULL, POOL_NEW = POOL_STOCK - POOL_CUT;
+  const uint64_t POOL_NEW = POOL_STOCK - POOL_CUT;
   for (int i = 0; i < 10; i++) {
     uint64_t v = 0; kernel_proc_copyout(pid, BASE + POOL_RVAS[i], &v, 8);
     if (v != POOL_STOCK) { fprintf(g_log, "pool: local %d diferente (%#lx)\n", i, v); return -7; }
@@ -165,6 +345,10 @@ static int try_patch(pid_t pid) {
   uint8_t c2[5]; kernel_proc_copyout(pid, CAVE_HOOK, c2, 5);
   int ok = !r1 && !memcmp(c2, call, 5);
   fprintf(g_log, "3o buffer: rotina %#llx rc=%d gancho rc=%d confere=%d\n", (unsigned long long)g_cave_va, r1, r2, ok);
+  { int so = read_cfg("saida", -1);   /* (06/12) -1 (ou sem a chave) = Auto: a resolucao que o PS5 manda para a TV */
+    if (ok && so == -1) { int src = 0, tv = tv_res_detect(&src); so = tv_res_to_saida(tv);
+      fprintf(g_log, "saida Auto: TV em %dp (%s) -> %s\n", tv, src == 1 ? "log do sistema" : src == 2 ? "guardado" : "nao achado", so ? (so == 1440 ? "1440p" : "1080p") : "4K"); }
+    if (ok && (so == 1440 || so == 1080)) g_saida = apply_saida(pid, so); }   /* (1440p) no mesmo congelamento: antes do ApplySettings */
   return ok ? 1 : -6;
 }
 /* Correcoes do jogo trazidas do FPS Unlocker (leomars32012-cyber) (PPSA38500 01.002.001), so as correcoes:
@@ -258,7 +442,10 @@ int main(void) {
   setvbuf(g_log, NULL, _IONBF, 0);
   fprintf(g_log, "----- boot3 (correcoes na abertura do jogo) -----\n");
   fprintf(g_log, "lpz framegen boot3: esperando o jogo abrir\n");
-  if (find_game() > 0) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ：请先关闭游戏，再加载 LPZ"); return 1; }
+  /* (0058) disparado pelo launcher (marca boot3_quieto) com o jogo ja abrindo (reabriu rapido): tenta pegar assim mesmo; a
+   * conferencia do heap ("tarde demais") impede mexer num jogo ja carregado */
+  if (find_game() > 0 && access("/data/lpz/boot3_quieto", F_OK)) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ：请先关闭游戏，再加载 LPZ"); return 1; }
+  if (find_game() > 0) fprintf(g_log, "(0058) o jogo ja esta abrindo: tentando pegar a abertura\n");
 #ifndef WAIT_FOREVER
   /* (0035) disparado de novo pelo launcher depois de o jogo fechar (ou dos 10 min): espera calado */
   if (access("/data/lpz/boot3_quieto", F_OK)) notify("LPZ：已就绪，请启动游戏");
@@ -297,6 +484,26 @@ int main(void) {
     if (read_native_gfx()) fprintf(g_log, "graficos: como o jogo vem (gfx_leve=1 no config liga sombras e volumetricos leves)\n");
     else apply_fix_group(pid, GFX_FIX, 3, "graficos (sombras, volumetricos)");
     int pct = read_res_pct();
+    if (g_saida == 1080) {   /* (1080p, sempre nativo e so em SDR) % de 1920x1080: o mesmo tamanho de render do 4K seria Render
+                              * resolution x 2 (60% = 2304x1296 > 1080p), entao fica 100% (1920x1080) salvo res_1080 */
+      /* (06/12) a escala do TAA2U vale sobre o tamanho dos buffers de tela do jogo (a funcao de tamanho maximo, 0x62eade0, multiplica por ele). Medido no console: SDR nativo 1080p, 50% = alvos de 960x540 (buffers 1920x1080); HDR, onde os buffers sao sempre 4K, 90% = 3456x1944 (o HDR estourava o pool de memoria de video). Por isso o HDR nao usa o nativo (ver apply_saida); no nativo (so SDR) a conta e sobre a saida. */
+      int p = read_cfg("res_1080", -1); if (p < 50 || p > 100) { p = pct * 2; if (p > 100) p = 100; }
+      fprintf(g_log, "resolucao interna (1080p nativo): %d%% = %dx%d\n", p, 1920 * p / 100, 1080 * p / 100);
+      build_res_fix(p); apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
+    } else if (g_saida == 1440) {   /* (1440p) a escala da cena tambem passa pelo apply_fix_group (bytes conferidos, VI-Patch respeitado) */
+      int p;
+      if (g_nativo) {   /* nativo: res_1440 = % da saida 2560x1440 (50..100); sem ela, o mesmo tamanho de render do 4K:
+                         * Render resolution x 1.5 (60% = 2304x1296; thegl0w p29: 1.0 + frame gen deixava o jogo em 36.7 ms) */
+        p = read_cfg("res_1440", -1); if (p < 50 || p > 100) { p = pct * 3 / 2; if (p > 100) p = 100; }   /* % da saida (ver o 1080p) */
+        fprintf(g_log, "resolucao interna (1440p nativo): %d%% = %dx%d\n", p, 2560 * p / 100, 1440 * p / 100);
+      } else {          /* (06/12) so a swapchain 1440p (HDR ou nativo=0): a tela final do jogo e 4K e o mihawk usa os pipes de 4K,
+                         * que pedem a cena de 2304x1296 no maximo. Fica a Render resolution do 4K (res_1440 abaixo de 2/3 vale) */
+        p = read_cfg("res_1440", -1);
+        if (p < 50 || p >= 67) p = pct;
+        fprintf(g_log, "resolucao interna (saida 1440p, tela 4K): %d%% do 4K = %dx%d\n", p, 3840 * p / 100, 2160 * p / 100);
+      }
+      if (p) { build_res_fix(p); apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)"); }
+    } else {
     /* (0046) "1080p" no VI-Patch: antes o LPZ deixava a resolucao com ele, mas o jogo seguia em 2560x1440 (o padrao, 1440p)
      * e a frame gen recusava ("texturas fora do previsto"; PS5 comum, fw 11.00). O LPZ tem prioridade (usuario, 03/12): aplica
      * a resolucao dele (60% padrao) mesmo com o 1080p ligado; se o VI-Patch ja tiver mexido no mesmo ponto, apply_fix_group
@@ -305,9 +512,14 @@ int main(void) {
     else fprintf(g_log, "resolucao interna: %d%%\n", pct);
     build_res_fix(pct);
     apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
+    }
     if (frozen) kill(pid, SIGCONT); }
   fclose(g_log);
-  if (r == 1) notify("LPZ：已检测到游戏，加载完成后将自动开启 60 FPS");   /* (0042) */
+  if (r == 1 && g_saida == 1080) notify("LPZ：已检测到游戏（1080p 输出），加载完成后将自动开启 60 FPS");
+  else if (r == 1 && g_saida == 1440) notify(g_nativo ? "LPZ：已检测到游戏（原生 1440p），加载完成后将自动开启 60 FPS"
+                                                 : "LPZ：已检测到游戏（1440p 输出），加载完成后将自动开启 60 FPS");
+  else if (r == 1) notify("LPZ：已检测到游戏，加载完成后将自动开启 60 FPS");   /* (0042) */
+  else if (r == -2) notify_fail("LPZ：重开游戏过快导致 60 FPS 未能挂载，请关闭游戏等待 2 秒后重开");   /* (0059) */
   else if (r != 0 && r != -8 && r != -9) notify_fail("LPZ：60 FPS 补帧未能启动，请重启游戏重试");   /* -8/-9 ja avisaram; 0 = o jogo fechou */
   return r == 1 ? 0 : 1;
 }

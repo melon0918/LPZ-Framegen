@@ -128,9 +128,17 @@ int mh_pad(int handle, uint8_t *data) {
   struct mh_state *s = (struct mh_state *)MH_STATE_ADDR;
   int rc = ((fn_padread_t)s->fn_padread)(handle, data);
   s->pad_rc = (uint32_t)rc;
+  /* (0057) o jogo le mais de um controle (ex.: o controle virtual de outro payload, que devolve 0): com so o ultimo lido,
+   * os botoes piscavam e o atalho do menu nunca ficava 400 ms apertado. Guarda o estado de cada controle e junta todos */
+  uint32_t hk = (uint32_t)handle + 1; int k = 0;   /* (+1: 0 = vaga livre) */
+  while (k < 4 && s->pad_h[k] != hk) k++;
+  if (k == 4) { k = 0; while (k < 4 && s->pad_h[k]) k++; }
+  if (k == 4) k = (int)(hk & 3);
+  s->pad_h[k] = hk; s->pad_hb[k] = (rc == 0 && data) ? *(uint32_t *)data : 0;
+  s->pad_buttons = s->pad_hb[0] | s->pad_hb[1] | s->pad_hb[2] | s->pad_hb[3];
   if (rc == 0 && data) {
     uint32_t b = *(uint32_t *)data;
-    s->pad_buttons = b; s->pad_or |= b; s->pad_seq++;
+    s->pad_or |= b; s->pad_seq++;
     for (int i = 0; i < 4; i++) s->pad_sticks[i] = data[4 + i];
     if (s->menu_open || (s->mask_c1 && (b & s->mask_c1) == s->mask_c1) || (s->mask_c2 && (b & s->mask_c2) == s->mask_c2)) {
       *(uint32_t *)data = b & 0x80000000u;
